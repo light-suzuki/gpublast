@@ -1,0 +1,612 @@
+use anyhow::{bail, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use gpublast::{
+    align::{GappedOptions, Scoring},
+    db, fasta,
+    primer::{self, Enzyme, Patterns, PcrRules, PrimerSet, SiteRules},
+    search::{
+        self, Backend, GappedDp, Mode, Options, DEFAULT_GAPPED_TRIGGER, DEFAULT_GAPPED_X_DROP,
+    },
+    seed::Strand,
+};
+use std::{
+    io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "gpublast",
+    version,
+    about = "Independent nucleotide search with explicit CPU/CUDA backends"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    Db(DbArgs),
+    Search(Box<SearchArgs>),
+    /// In-silico PCR: binding sites, products and restriction digests of
+    /// primer pairs against one or more DBs (e.g. CAPS markers across cultivars).
+    Primer(Box<PrimerArgs>),
+    /// List the built-in restriction enzymes.
+    Enzymes,
+    Doctor,
+}
+
+#[derive(Args, Debug)]
+struct DbArgs {
+    #[command(subcommand)]
+    command: DbCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum DbCommand {
+    Build {
+        #[arg(short, long)]
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    Info {
+        #[arg(short, long)]
+        db: PathBuf,
+    },
+    /// Validate sequence boundaries, payload sizes, and available BLAKE3 checksums.
+    Verify {
+        #[arg(short, long)]
+        db: PathBuf,
+    },
+    ExportFasta {
+        #[arg(short, long)]
+        db: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 80)]
+        line_width: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    Tsv,
+    Json,
+}
+
+#[derive(Args, Debug)]
+struct SearchArgs {
+    #[arg(short, long)]
+    db: PathBuf,
+    #[arg(short, long)]
+    query: PathBuf,
+    /// Required. auto: each stage (scan, gapped DP) on the GPU when the job
+    /// is large enough for it to pay off, else (or without a usable GPU) on
+    /// the CPU; the output is identical. `--stats` reports the choice.
+    #[arg(long, value_enum)]
+    backend: Backend,
+    #[arg(long, value_enum, default_value = "ungapped")]
+    mode: Mode,
+    #[arg(long, value_enum, default_value = "both")]
+    strand: Strand,
+    #[arg(long, default_value_t = 11)]
+    word_size: usize,
+    /// Lowercase query bases may extend alignments but cannot initiate seeds.
+    #[arg(long)]
+    mask_lowercase: bool,
+    /// Global pre-extension limit. Exceeding it is an error, never silent truncation.
+    #[arg(long, default_value_t = 1_000_000)]
+    max_seeds: usize,
+    /// Global post-filter output cap; truncation is reported in statistics.
+    #[arg(long, default_value_t = 10_000)]
+    max_hits: usize,
+    /// Keep only each query's N best hits (by the output order) before the global
+    /// --max-hits cap; 0 = no per-query limit. Truncation is reported in statistics.
+    #[arg(long, default_value_t = 0)]
+    max_hits_per_query: usize,
+    #[arg(long, default_value_t = 20)]
+    min_score: i64,
+    #[arg(long, default_value_t = 0.0)]
+    min_identity: f64,
+    #[arg(long, default_value_t = 0.0)]
+    min_coverage: f64,
+    #[arg(long, default_value_t = 2)]
+    reward: i64,
+    #[arg(long, default_value_t = 3)]
+    penalty: i64,
+    #[arg(long, default_value_t = 5)]
+    gap_open: i64,
+    #[arg(long, default_value_t = 2)]
+    gap_extend: i64,
+    #[arg(long, default_value_t = 20)]
+    x_drop: i64,
+    #[arg(long, default_value_t = 32)]
+    band_width: usize,
+    /// Maximum query and subject flank on each side of a gapped seed anchor.
+    #[arg(long, default_value_t = 2048)]
+    gapped_flank: usize,
+    /// Stop a gapped DP side when a whole row falls this far below its best raw
+    /// score; "off" computes the full flank (0.2 behaviour).
+    #[arg(long, default_value_t = XDrop(Some(DEFAULT_GAPPED_X_DROP)), value_parser = parse_x_drop)]
+    gapped_x_drop: XDrop,
+    /// Gapped mode: extend every seed, even one inside an alignment already found
+    /// for the same query strand and subject (0.2 behaviour; slower, redundant hits).
+    #[arg(long)]
+    keep_contained: bool,
+    /// Gapped mode: minimum ungapped raw score of an HSP for it to start a gapped
+    /// extension (0 = every HSP). Ignored with --keep-contained.
+    #[arg(long, default_value_t = DEFAULT_GAPPED_TRIGGER)]
+    gapped_trigger: i64,
+    /// Do not seed from query words that occur at more than N reference
+    /// positions (repeat masking by word frequency; costs one extra scan).
+    /// 0 = off: every word seeds.
+    #[arg(long, default_value_t = 0)]
+    max_word_occurrences: u64,
+    /// Where gapped DP runs: auto = on the GPU with --backend cuda, else the
+    /// CPU; cpu; cpu-waves = the GPU's batching on the CPU (a check mode).
+    /// Output is identical for every choice.
+    #[arg(long, value_enum, default_value = "auto")]
+    gapped_dp: GappedDp,
+    #[arg(long, default_value_t = 2_000_000)]
+    max_dp_cells: usize,
+    #[arg(long, default_value_t = 0)]
+    device: usize,
+    #[arg(long, default_value_t = 4_194_304)]
+    scan_tile: usize,
+    /// Worker threads for indexing, CPU scanning, extension and sorting; 0 = all
+    /// logical CPUs. Results do not depend on this value.
+    #[arg(long, default_value_t = 0)]
+    threads: usize,
+    #[arg(long, value_enum, default_value = "tsv")]
+    format: OutputFormat,
+    /// New output file. Existing paths are never overwritten.
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+    /// Write machine-readable run statistics to a new JSON file.
+    #[arg(long)]
+    stats: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct PrimerArgs {
+    /// gpublast DB. Repeat to screen several genomes; LABEL=PATH sets the
+    /// label used in the output (default: the directory name).
+    #[arg(short, long, required = true)]
+    db: Vec<String>,
+    /// Primer pairs, one per line: name, forward, reverse[, enzymes]
+    /// (tab- or comma-separated, 5'->3').
+    #[arg(short, long)]
+    primers: PathBuf,
+    /// Required. auto: the GPU for large DBs and primer sets, else (or
+    /// without a usable GPU) the CPU; the output is identical. `--stats`
+    /// reports the choice per DB.
+    #[arg(long, value_enum)]
+    backend: Backend,
+    /// Most substitutions in a binding site (ambiguous DB bases count).
+    #[arg(long, default_value_t = 4)]
+    max_mismatches: u32,
+    /// 3'-terminal bases checked by --max-three-prime-mismatches (0 = off).
+    #[arg(long, default_value_t = 5)]
+    three_prime_window: usize,
+    #[arg(long, default_value_t = 1)]
+    max_three_prime_mismatches: u32,
+    /// Also require the 3'-terminal base to match.
+    #[arg(long)]
+    require_3prime_match: bool,
+    #[arg(long, default_value_t = 40)]
+    min_product: u64,
+    #[arg(long, default_value_t = 4000)]
+    max_product: u64,
+    /// Products closer in size than this are taken to co-migrate on a gel.
+    #[arg(long, default_value_t = 50)]
+    gel_gap: u64,
+    /// Products listed per pair and DB (best first); all are counted.
+    #[arg(long, default_value_t = 100)]
+    max_products_per_pair: usize,
+    /// A primer with more binding sites in a DB is reported as `repeat` and
+    /// its products are not enumerated.
+    #[arg(long, default_value_t = 100_000)]
+    max_sites_per_primer: usize,
+    /// Enzyme applied to every pair: a built-in name (see `gpublast enzymes`)
+    /// or NAME=SITE with ^ at the top-strand cut. Repeatable.
+    #[arg(long)]
+    enzyme: Vec<String>,
+    #[arg(long, default_value_t = 0)]
+    device: usize,
+    #[arg(long, default_value_t = 16_777_216)]
+    scan_tile: usize,
+    /// Worker threads; 0 = all logical CPUs. Results do not depend on this value.
+    #[arg(long, default_value_t = 0)]
+    threads: usize,
+    /// One row per pair and DB: verdict, best product, digest, and whether the
+    /// best product differs between the DBs.
+    #[arg(long)]
+    summary: Option<PathBuf>,
+    /// Every listed product.
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+    /// Every binding site of every primer.
+    #[arg(long)]
+    sites: Option<PathBuf>,
+    #[arg(long)]
+    stats: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct XDrop(Option<i64>);
+
+impl std::fmt::Display for XDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(x) => write!(f, "{x}"),
+            None => write!(f, "off"),
+        }
+    }
+}
+
+fn parse_x_drop(value: &str) -> Result<XDrop, String> {
+    if value.eq_ignore_ascii_case("off") {
+        return Ok(XDrop(None));
+    }
+    value
+        .parse::<i64>()
+        .map(|x| XDrop(Some(x)))
+        .map_err(|_| "expected a non-negative raw score or \"off\"".into())
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Db(args) => run_db(args.command),
+        Command::Search(args) => run_search(*args),
+        Command::Primer(args) => run_primer(*args),
+        Command::Enzymes => {
+            println!("name\tsite");
+            for e in Enzyme::builtin() {
+                println!("{}\t{}", e.name, e.display_site());
+            }
+            Ok(())
+        }
+        Command::Doctor => {
+            println!("GPUBLAST {}", env!("CARGO_PKG_VERSION"));
+            println!("nucleotide-only: yes\ncpu: yes\nautomatic backend selection: --backend auto");
+            println!("cuda feature compiled: {}", cfg!(feature = "cuda"));
+            println!("CUDA runtime/GPU probe: not performed\nextension backend: CPU (multithreaded)\nBLAST E-values: not implemented");
+            Ok(())
+        }
+    }
+}
+
+fn run_db(command: DbCommand) -> Result<()> {
+    match command {
+        DbCommand::Build { input, output } => {
+            let m = db::build(&input, &output)?;
+            println!(
+                "built {}: {} sequences, {} bases",
+                output.display(),
+                m.sequence_count,
+                m.total_bases
+            );
+        }
+        DbCommand::Info { db: root } | DbCommand::Verify { db: root } => {
+            let d = db::load(&root)?;
+            println!(
+                "format: {} v{}\nsequences: {}\nbases: {}\n2-bit bytes: {}\nambiguity bytes: {}",
+                d.manifest.format,
+                d.manifest.version,
+                d.manifest.sequence_count,
+                d.manifest.total_bases,
+                d.packed.len(),
+                d.ambiguity.len()
+            );
+            println!(
+                "integrity: structure OK; checksums {}",
+                if d.manifest.checksums.is_some() {
+                    "verified"
+                } else {
+                    "not present (legacy v1 DB)"
+                }
+            );
+        }
+        DbCommand::ExportFasta {
+            db,
+            output,
+            line_width,
+        } => db::export_fasta(&db, &output, line_width)?,
+    }
+    Ok(())
+}
+
+fn write_new<F: FnOnce(&mut dyn Write) -> Result<()>>(path: &Path, f: F) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut out = BufWriter::new(tmp.as_file_mut());
+        f(&mut out)?;
+        out.flush()?;
+    }
+    tmp.persist_noclobber(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn run_search(args: SearchArgs) -> Result<()> {
+    let options = Options {
+        backend: args.backend,
+        mode: args.mode,
+        strand: args.strand,
+        word_size: args.word_size,
+        mask_lowercase: args.mask_lowercase,
+        max_seeds: args.max_seeds,
+        max_hits: args.max_hits,
+        max_hits_per_query: (args.max_hits_per_query > 0).then_some(args.max_hits_per_query),
+        min_score: args.min_score,
+        min_identity: args.min_identity,
+        min_coverage: args.min_coverage,
+        scoring: Scoring {
+            reward: args.reward,
+            penalty: args.penalty,
+            gap_open: args.gap_open,
+            gap_extend: args.gap_extend,
+            x_drop: args.x_drop,
+        },
+        gapped: GappedOptions {
+            band: args.band_width,
+            flank: args.gapped_flank,
+            max_cells: args.max_dp_cells,
+            x_drop: args.gapped_x_drop.0,
+        },
+        keep_contained: args.keep_contained,
+        gapped_trigger: args.gapped_trigger,
+        max_word_occurrences: (args.max_word_occurrences > 0).then_some(args.max_word_occurrences),
+        gapped_dp: args.gapped_dp,
+        device: args.device,
+        scan_tile: args.scan_tile,
+        ..Options::default()
+    };
+    options.validate()?;
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(args.threads)
+        .build_global()?;
+    for path in [&args.out, &args.stats].into_iter().flatten() {
+        if path.exists() {
+            bail!("output already exists: {}", path.display());
+        }
+    }
+    if args.out.is_some() && args.out == args.stats {
+        bail!("--out and --stats must be different files");
+    }
+    let start = Instant::now();
+    // Device initialization overlaps loading. `auto` skips it for a small DB
+    // if no stage could use the device.
+    let bases = (options.backend == Backend::Auto)
+        .then(|| db::load_manifest(&args.db).ok().map(|m| m.total_bases))
+        .flatten();
+    let warm = search::warm_up(&options, bases);
+    let outcome = search_and_write(&args, &options, &warm, start);
+    #[cfg(all(unix, feature = "cuda"))]
+    if warm.running() {
+        // `auto` did not need the device, whose initialization is still
+        // inside the CUDA driver: a normal exit could crash in the driver's
+        // exit handlers. Every output is complete; end the process at once.
+        let code = match &outcome {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Error: {e:?}");
+                1
+            }
+        };
+        let _ = io::stdout().flush();
+        // SAFETY: only ends the process; nothing runs afterwards.
+        unsafe { libc::_exit(code) }
+    }
+    outcome
+}
+
+fn search_and_write(
+    args: &SearchArgs,
+    options: &Options,
+    warm: &search::Warm,
+    start: Instant,
+) -> Result<()> {
+    let database = db::load(&args.db)?;
+    let queries = fasta::read_all(&args.query)?;
+    let load_seconds = start.elapsed().as_secs_f64();
+    let result = search::run_warm(&database, &queries, options, warm)?;
+    let write_result = |out: &mut dyn Write| -> Result<()> {
+        match args.format {
+            OutputFormat::Tsv => search::write_tsv(out, &result),
+            OutputFormat::Json => {
+                serde_json::to_writer_pretty(out, &result)?;
+                Ok(())
+            }
+        }
+    };
+    match &args.out {
+        Some(path) => write_new(path, write_result)?,
+        None => {
+            let mut out = BufWriter::new(io::stdout().lock());
+            write_result(&mut out)?;
+            out.flush()?;
+        }
+    }
+    let report = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"), "backend": format!("{:?}", args.backend),
+        "mode": format!("{:?}", args.mode), "word_size": args.word_size,
+        "gapped_x_drop": args.gapped_x_drop.0,
+        "gapped_trigger": args.gapped_trigger, "keep_contained": args.keep_contained,
+        "max_word_occurrences": args.max_word_occurrences,
+        "load_seconds": load_seconds, "total_seconds": start.elapsed().as_secs_f64(),
+        "search": result.stats,
+    });
+    if let Some(path) = &args.stats {
+        write_new(path, |out| {
+            serde_json::to_writer_pretty(out, &report)?;
+            Ok(())
+        })?;
+    }
+    eprintln!("{}", serde_json::to_string(&report)?);
+    Ok(())
+}
+
+fn db_label(spec: &str) -> (String, PathBuf) {
+    if let Some((label, path)) = spec.split_once('=') {
+        if !label.is_empty() && !label.contains('/') {
+            return (label.to_owned(), PathBuf::from(path));
+        }
+    }
+    let path = PathBuf::from(spec);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| spec.to_owned());
+    let label = name.strip_suffix(".gpudb").unwrap_or(&name).to_owned();
+    (label, path)
+}
+
+fn run_primer(args: PrimerArgs) -> Result<()> {
+    let site_rules = SiteRules {
+        max_mismatches: args.max_mismatches,
+        three_prime_window: args.three_prime_window,
+        max_three_prime_mismatches: args.max_three_prime_mismatches,
+        require_terminal_match: args.require_3prime_match,
+    };
+    let pcr_rules = PcrRules {
+        min_product: args.min_product,
+        max_product: args.max_product,
+        gel_gap: args.gel_gap,
+        max_products_per_pair: args.max_products_per_pair,
+        max_sites_per_primer: args.max_sites_per_primer,
+    };
+    site_rules.validate()?;
+    pcr_rules.validate()?;
+    #[cfg(not(feature = "cuda"))]
+    if matches!(args.backend, Backend::Cuda) {
+        bail!("CUDA support not compiled; rebuild with --features cuda. No CPU fallback was used");
+    }
+    if args.summary.is_none() && args.out.is_none() && args.sites.is_none() {
+        bail!("give at least one of --summary, --out and --sites");
+    }
+    let outputs: Vec<&PathBuf> = [&args.summary, &args.out, &args.sites, &args.stats]
+        .into_iter()
+        .flatten()
+        .collect();
+    for (i, path) in outputs.iter().enumerate() {
+        if path.exists() {
+            bail!("output already exists: {}", path.display());
+        }
+        if outputs[..i].contains(path) {
+            bail!("output files must be different: {}", path.display());
+        }
+    }
+    let dbs: Vec<(String, PathBuf)> = args.db.iter().map(|d| db_label(d)).collect();
+    for (i, (label, _)) in dbs.iter().enumerate() {
+        if label.is_empty() || label.contains(char::is_whitespace) {
+            bail!("invalid DB label '{label}'; use LABEL=PATH");
+        }
+        if dbs[..i].iter().any(|(l, _)| l == label) {
+            bail!("duplicate DB label '{label}'; use LABEL=PATH");
+        }
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(args.threads)
+        .build_global()?;
+    let start = Instant::now();
+    let for_all = args
+        .enzyme
+        .iter()
+        .map(|e| Enzyme::parse(e))
+        .collect::<Result<Vec<_>>>()?;
+    let set = PrimerSet::read(&args.primers, &for_all)?;
+    let patterns = Patterns::new(&set.primers, site_rules)?;
+    let mut reports = Vec::new();
+    for (label, path) in &dbs {
+        let t = Instant::now();
+        let database = db::load(path)?;
+        let load_seconds = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let device = match args.backend {
+            Backend::Cpu => false,
+            Backend::Cuda => true,
+            Backend::Auto => primer::auto_device(database.manifest.total_bases, set.primers.len()),
+        };
+        let mut device_error = None;
+        #[cfg(feature = "cuda")]
+        let on_device = if device {
+            match gpublast::cuda::primer_sites(&database, &patterns, args.device, args.scan_tile) {
+                Ok(found) => Some(found),
+                Err(e) if args.backend == Backend::Auto => {
+                    device_error = Some(format!("{e:#}"));
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let on_device: Option<(Vec<primer::RawSite>, f64)> = {
+            if device {
+                device_error = Some("CUDA support not compiled".to_owned());
+            }
+            None
+        };
+        let (raw, init, scan_backend) = match on_device {
+            Some((raw, init)) => (raw, Some(init), "cuda"),
+            None => (primer::scan_cpu(&database, &patterns), None, "cpu"),
+        };
+        let scan_seconds = t.elapsed().as_secs_f64();
+        let mut r = primer::report(
+            &database,
+            label,
+            &set,
+            &patterns,
+            &raw,
+            &pcr_rules,
+            args.sites.is_some(),
+        );
+        r.stats.load_seconds = load_seconds;
+        r.stats.scan_seconds = scan_seconds;
+        r.stats.device_init_seconds = init;
+        r.stats.scan_backend = scan_backend;
+        r.stats.device_error = device_error;
+        eprintln!("{}", serde_json::to_string(&r.stats)?);
+        reports.push(r);
+    }
+    if let Some(path) = &args.summary {
+        write_new(path, |out| primer::write_summary(out, &set, &reports))?;
+    }
+    if let Some(path) = &args.out {
+        write_new(path, |out| primer::write_products(out, &set, &reports))?;
+    }
+    if let Some(path) = &args.sites {
+        write_new(path, |out| primer::write_sites(out, &set, &reports))?;
+    }
+    let mut verdicts = std::collections::BTreeMap::<&str, usize>::new();
+    for r in &reports {
+        for p in &r.pairs {
+            *verdicts.entry(p.verdict.as_str()).or_default() += 1;
+        }
+    }
+    let report = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"), "backend": format!("{:?}", args.backend),
+        "site_rules": site_rules, "pcr_rules": pcr_rules,
+        "pairs": set.pairs.len(), "distinct_primers": set.primers.len(),
+        "key_len": patterns.key_len, "key_bound": patterns.key_bound,
+        "verdicts": verdicts,
+        "dbs": reports.iter().map(|r| &r.stats).collect::<Vec<_>>(),
+        "total_seconds": start.elapsed().as_secs_f64(),
+    });
+    if let Some(path) = &args.stats {
+        write_new(path, |out| {
+            serde_json::to_writer_pretty(out, &report)?;
+            Ok(())
+        })?;
+    }
+    eprintln!("{}", serde_json::to_string(&report)?);
+    Ok(())
+}

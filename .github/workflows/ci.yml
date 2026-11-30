@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  formatting:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --all-targets
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --locked --release
+      - run: python3 scripts/smoke_test.py --binary target/release/gpublast
+      - run: python3 scripts/benchmark.py --binary target/release/gpublast --out benchmark.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpu-benchmark
+          path: benchmark.json
+
+  cuda-host-check:
+    # Explicit CUDA bindings + dynamic loading: compile the host without nvcc/GPU.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cuda-check
+      - run: cargo check --locked --features cuda --all-targets
+      - run: python3 scripts/test_kernel.py
+      # Real CUDA tests remain explicitly ignored until an NVIDIA runner exists.
