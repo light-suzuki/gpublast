@@ -35,7 +35,18 @@ pub fn parse<R: BufRead, F: FnMut(FastaRecord) -> Result<()>>(reader: R, mut f: 
     let mut count = 0usize;
     for (line_no, line) in reader.lines().enumerate() {
         let line = line.with_context(|| format!("FASTA line {}", line_no + 1))?;
+        let line = if line_no == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            &line
+        };
         if let Some(header) = line.strip_prefix('>') {
+            if header.contains('\r') {
+                bail!(
+                    "unexpected carriage return in FASTA header at line {}",
+                    line_no + 1
+                );
+            }
             if let Some(record) = current.take() {
                 emit(record, &mut f)?;
             }

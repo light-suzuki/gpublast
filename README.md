@@ -244,6 +244,8 @@ cargo build --release
 FASTA gzip is detected by its magic bytes, including concatenated members.
 Plain FASTA works identically. Build/export/search output destinations must be
 new paths; existing files are not overwritten. Parent directories must exist.
+Search and primer commands resolve parent directories before checking for
+duplicate destinations. On Windows, use distinct names even ignoring ASCII case.
 A 0.1 exact-seed workflow now needs `--mode seeds` explicitly. To retain its
 plus-only search direction add `--strand plus`. The output schema also changed.
 
@@ -342,8 +344,9 @@ gpublast enzymes          # built-in enzymes and their cut sites
 
 `pairs.tsv` has one pair per line: name, forward, reverse, and optionally
 enzymes for that pair, separated by tabs (or commas when a line has no tab).
-Primers are 5'→3', A/C/G/T only, at least 12 nt. `#` lines are comments; a
-first line whose forward column is not DNA is a header.
+Primers are 5'→3', A/C/G/T only, at least 12 nt. `#` lines are comments.
+The optional header must have nonempty, non-DNA labels in both primer columns
+so a single malformed field on the first data line is reported.
 
 ```text
 name	forward	reverse	enzymes
@@ -424,6 +427,11 @@ subject ID, coordinates/strand, then CIGAR. Identical rows are deduplicated.
 The final cap is global; `--max-hits-per-query` applies first if set. Inspect `truncated` and
 `total_hits/emitted_hits`, especially for large query batches. Stdout is results;
 stderr ends with JSON run metadata. `--stats` saves that metadata separately.
+When either cap removes hits, `truncated_queries` lists the affected queries,
+including those with zero emitted rows. Each entry identifies the one-based
+input FASTA record number (`query_number`) and reports `total_hits`,
+`emitted_hits`, `dropped_by_query_cap` and `dropped_by_global_cap`.
+The list follows query-ID sort order and is omitted when no hits were dropped.
 Output and statistics publication are individually no-clobber, not a two-file
 transaction; a failure writing statistics may occur after results were saved.
 

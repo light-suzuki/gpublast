@@ -433,7 +433,7 @@ impl PrimerSet {
     /// One pair per line: `name, forward, reverse[, enzymes]`, separated by
     /// tabs (or commas when the line has no tab). Enzymes are separated by
     /// commas, semicolons or spaces. Blank lines and `#` lines are skipped; a
-    /// first line whose forward column is not DNA is taken as a header.
+    /// header needs non-DNA labels in both primer columns.
     /// `for_all` enzymes are added to every pair.
     pub fn read(path: &Path, for_all: &[Enzyme]) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
@@ -441,8 +441,8 @@ impl PrimerSet {
         let mut first = true;
         for (i, line) in BufReader::new(file).lines().enumerate() {
             let line = line.with_context(|| format!("primer file line {}", i + 1))?;
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            let line = line.trim_start_matches('\u{feff}');
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
                 continue;
             }
             let fields: Vec<&str> = if line.contains('\t') {
@@ -456,7 +456,9 @@ impl PrimerSet {
                     i + 1
                 );
             }
-            if std::mem::take(&mut first) && !is_dna(fields[1]) {
+            if std::mem::take(&mut first)
+                && fields[1..3].iter().all(|s| !s.is_empty() && !is_dna(s))
+            {
                 continue;
             }
             let mut enzymes = for_all.to_vec();

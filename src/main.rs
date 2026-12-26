@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gpublast::{
     align::{GappedOptions, Scoring},
@@ -100,7 +100,8 @@ struct SearchArgs {
     /// Global pre-extension limit. Exceeding it is an error, never silent truncation.
     #[arg(long, default_value_t = 1_000_000)]
     max_seeds: usize,
-    /// Global post-filter output cap; truncation is reported in statistics.
+    /// Global post-filter output cap. Statistics list affected input
+    /// record numbers, including queries with no rows left after truncation.
     #[arg(long, default_value_t = 10_000)]
     max_hits: usize,
     /// Keep only each query's N best hits (by the output order) before the global
@@ -319,12 +320,37 @@ fn run_db(command: DbCommand) -> Result<()> {
     Ok(())
 }
 
-fn write_new<F: FnOnce(&mut dyn Write) -> Result<()>>(path: &Path, f: F) -> Result<()> {
-    let parent = path
-        .parent()
+fn output_parent(path: &Path) -> &Path {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        .unwrap_or(Path::new("."))
+}
+
+fn validate_outputs<const N: usize>(outputs: [&Option<PathBuf>; N]) -> Result<()> {
+    let mut seen = Vec::new();
+    for path in outputs.into_iter().flatten() {
+        match path.symlink_metadata() {
+            Ok(_) => bail!("output already exists: {}", path.display()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("invalid output: {}", path.display())),
+        }
+        let parent = output_parent(path)
+            .canonicalize()
+            .with_context(|| format!("invalid output directory for {}", path.display()))?;
+        let name = path.file_name().context("output file name required")?;
+        let dest = parent.join(name);
+        #[cfg(windows)]
+        let dest = dest.as_os_str().to_ascii_lowercase();
+        if seen.contains(&dest) {
+            bail!("output files must be different: {}", path.display());
+        }
+        seen.push(dest);
+    }
+    Ok(())
+}
+
+fn write_new<F: FnOnce(&mut dyn Write) -> Result<()>>(path: &Path, f: F) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(output_parent(path))?;
     {
         let mut out = BufWriter::new(tmp.as_file_mut());
         f(&mut out)?;
@@ -372,14 +398,7 @@ fn run_search(args: SearchArgs) -> Result<()> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(args.threads)
         .build_global()?;
-    for path in [&args.out, &args.stats].into_iter().flatten() {
-        if path.exists() {
-            bail!("output already exists: {}", path.display());
-        }
-    }
-    if args.out.is_some() && args.out == args.stats {
-        bail!("--out and --stats must be different files");
-    }
+    validate_outputs([&args.out, &args.stats])?;
     let start = Instant::now();
     // Device initialization overlaps loading. `auto` skips it for a small DB
     // if no stage could use the device.
@@ -455,7 +474,7 @@ fn search_and_write(
 
 fn db_label(spec: &str) -> (String, PathBuf) {
     if let Some((label, path)) = spec.split_once('=') {
-        if !label.is_empty() && !label.contains('/') {
+        if !label.is_empty() && !label.contains(['/', '\\']) {
             return (label.to_owned(), PathBuf::from(path));
         }
     }
@@ -466,6 +485,17 @@ fn db_label(spec: &str) -> (String, PathBuf) {
         .unwrap_or_else(|| spec.to_owned());
     let label = name.strip_suffix(".gpudb").unwrap_or(&name).to_owned();
     (label, path)
+}
+
+#[test]
+fn equals_in_db_path_is_not_a_label_separator() {
+    for path in ["data/test=a.gpudb", r"data\test=a.gpudb"] {
+        assert_eq!(db_label(path).1, PathBuf::from(path));
+        assert_eq!(
+            db_label(&format!("label={path}")),
+            ("label".into(), PathBuf::from(path))
+        );
+    }
 }
 
 fn run_primer(args: PrimerArgs) -> Result<()> {
@@ -491,18 +521,7 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
     if args.summary.is_none() && args.out.is_none() && args.sites.is_none() {
         bail!("give at least one of --summary, --out and --sites");
     }
-    let outputs: Vec<&PathBuf> = [&args.summary, &args.out, &args.sites, &args.stats]
-        .into_iter()
-        .flatten()
-        .collect();
-    for (i, path) in outputs.iter().enumerate() {
-        if path.exists() {
-            bail!("output already exists: {}", path.display());
-        }
-        if outputs[..i].contains(path) {
-            bail!("output files must be different: {}", path.display());
-        }
-    }
+    validate_outputs([&args.summary, &args.out, &args.sites, &args.stats])?;
     let dbs: Vec<(String, PathBuf)> = args.db.iter().map(|d| db_label(d)).collect();
     for (i, (label, _)) in dbs.iter().enumerate() {
         if label.is_empty() || label.contains(char::is_whitespace) {

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -11,7 +12,7 @@ import tempfile
 
 
 def run(binary: Path, *args: str, ok: bool = True) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run([str(binary), *args], capture_output=True, text=True, timeout=120)
+    result = subprocess.run([str(binary), *args], capture_output=True, encoding="utf-8", timeout=120)
     if (result.returncode == 0) != ok:
         raise AssertionError(f"Unexpected exit {result.returncode}: {args}\n{result.stderr}")
     return result
@@ -71,6 +72,16 @@ def main() -> None:
         common = ("search", "--db", str(db), "--query", str(query_path), "--backend", args.backend)
         run(binary, *common, "--out", str(protected), ok=False)
         assert protected.read_text() == "keep me"
+        alias_dir = root / "subdir"
+        alias_dir.mkdir()
+        same = root / "same.tsv"
+        run(binary, *common, "--out", str(same), "--stats", str(alias_dir / ".." / same.name), ok=False)
+        assert not same.exists()
+        run(binary, *common, "--out", str(same), "--stats", str(root / "missing" / "stats.json"), ok=False)
+        assert not same.exists()
+        if os.name == "nt":
+            run(binary, *common, "--out", str(same), "--stats", str(root / "SAME.tsv"), ok=False)
+            assert not same.exists()
         absent = root / "overflow.tsv"
         run(binary, *common, "--word-size", "2", "--max-seeds", "1", "--out", str(absent), ok=False)
         assert not absent.exists()
