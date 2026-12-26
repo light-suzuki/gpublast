@@ -1433,7 +1433,7 @@ impl<'db> Session<'db> {
         plan: &mut crate::memory::MemoryPlan,
     ) -> Result<(Vec<crate::primer::RawSite>, f64)> {
         let key = (device, tile, false);
-        *plan=crate::memory::MemoryPlan::primer(self.db,tile,patterns,plan.limit_bytes);
+        *plan = crate::memory::MemoryPlan::primer(self.db, tile, patterns, plan.limit_bytes);
         let start = Instant::now();
         if self.scanner.as_ref().is_some_and(|(k, _)| *k != key) {
             self.scanner = None;
@@ -1915,8 +1915,10 @@ fn run_inner(
         .into_par_iter()
         .map(|c| ctx.materialize(c))
         .collect();
-    #[cfg(feature="cuda")]
-    { memory.reused &= scanner.is_some(); }
+    #[cfg(feature = "cuda")]
+    {
+        memory.reused &= scanner.is_some();
+    }
     let stats = Stats {
         query_count: queries.len(),
         query_lowercase_bases,
