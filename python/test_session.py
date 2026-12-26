@@ -1,5 +1,6 @@
 """Run with GPUBLAST_BINARY pointing to a session-enabled binary."""
 
+import json
 import os
 import subprocess
 import unittest
@@ -12,6 +13,15 @@ from gpublast_session import RequestError, Session, SessionError
 
 
 class Client(unittest.TestCase):
+    def test_malformed_bytes_do_not_abort_session(self):
+        job = subprocess.run(
+            [self.binary, "session", "--db", self.db, "--backend", self.backend],
+            input=b'{"op":"release"}\n\xff\n{"op":"release"}\n',
+            stdout=subprocess.PIPE, check=True, timeout=30)
+        replies = [json.loads(line) for line in job.stdout.splitlines()]
+        self.assertEqual([row["ok"] for row in replies], [True, False, True])
+        self.assertTrue(all(row["schema_version"] == 1 for row in replies))
+
     @classmethod
     def setUpClass(cls):
         tmp = TemporaryDirectory()

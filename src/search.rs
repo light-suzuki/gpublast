@@ -1433,6 +1433,7 @@ impl<'db> Session<'db> {
         plan: &mut crate::memory::MemoryPlan,
     ) -> Result<(Vec<crate::primer::RawSite>, f64)> {
         let key = (device, tile, false);
+        *plan=crate::memory::MemoryPlan::primer(self.db,tile,patterns,plan.limit_bytes);
         let start = Instant::now();
         if self.scanner.as_ref().is_some_and(|(k, _)| *k != key) {
             self.scanner = None;
@@ -1446,6 +1447,9 @@ impl<'db> Session<'db> {
             None => crate::cuda::GpuScanner::new(self.db, device, tile)?,
         };
         let init = start.elapsed().as_secs_f64();
+        // The DB and search tile are now resident. Primer output scratch
+        // is distinct and must still fit in the *current* free memory.
+        plan.resident_bytes = plan.database_bytes;
         let (sites, setup) =
             crate::cuda::primer_sites_inner(self.db, patterns, device, tile, plan, Some(&gpu))?;
         self.scanner = Some((key, gpu));
@@ -1548,6 +1552,9 @@ fn run_inner(
             session.release_device();
         }
         memory.reused = session.scanner.is_some();
+        if memory.reused {
+            memory.resident_bytes = memory.database_bytes.saturating_add(memory.scratch_bytes);
+        }
     }
     let usable = |device: &mut Device,
                   auto: &mut Option<AutoChoice>,
@@ -1562,7 +1569,10 @@ fn run_inner(
     };
     let scan_on_device = match options.backend {
         Backend::Cpu => false,
-        Backend::Cuda => true,
+        Backend::Cuda => {
+            device.ready(&mut memory).map_err(anyhow::Error::msg)?;
+            true
+        }
         Backend::Auto => {
             db.manifest.total_bases >= options.auto_device_scan_bases
                 && usable(&mut device, &mut auto, &mut memory)
@@ -1576,8 +1586,6 @@ fn run_inner(
     };
     #[cfg(feature = "cuda")]
     if scan_on_device && scanner.is_none() {
-        // Holds the warm-up's context (explicit CUDA reports errors below).
-        device.ready(&mut memory).map_err(anyhow::Error::msg)?;
         match crate::cuda::GpuScanner::with_seed_mask(
             db,
             options.device,
@@ -1907,6 +1915,8 @@ fn run_inner(
         .into_par_iter()
         .map(|c| ctx.materialize(c))
         .collect();
+    #[cfg(feature="cuda")]
+    { memory.reused &= scanner.is_some(); }
     let stats = Stats {
         query_count: queries.len(),
         query_lowercase_bases,

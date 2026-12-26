@@ -66,7 +66,9 @@ sees only one reference and does not infer cross-reference differences.
 * The client exposes immutable Hit objects and result containers with
   typed statistics dictionaries. Stats keep additional keys. New Hit
   fields are ignored. Search TSV and the three primer tables retain CLI
-  headers. Treat this API as experimental until the protocol is versioned.
+  headers. The client requires session schema 1. Additions to statistics
+  are compatible. A breaking envelope or coordinate change requires a
+  new schema and an updated client.
 * Coordinates are 1-based inclusive. Query coordinates ascend. Subject
   coordinates descend for minus-strand search hits. CIGAR follows the
   original query direction. Percent identity and coverage range from 0 to

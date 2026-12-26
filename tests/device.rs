@@ -43,6 +43,21 @@ fn device_repeated_and_hybrid() {
         assert_eq!(stats.gapped_dp, Some(if dp == 0 { "cuda" } else { "cpu" }));
     }
     o.backend = Backend::Cuda;
+    let mut session = search::Session::new(&db);
+    let mut bounded = o.clone();
+    bounded.vram_bytes = Some(128 << 20);
+    assert!(session.run(&q, &bounded).is_err());
+    bounded.mode = Mode::Ungapped;
+    session.run(&q, &bounded).unwrap();
+    bounded.mode = Mode::Gapped;
+    assert!(session
+        .run(&q, &bounded)
+        .unwrap_err()
+        .to_string()
+        .contains("VRAM budget"));
+    bounded.mode = Mode::Ungapped;
+    let again = session.run(&q, &bounded).unwrap();
+    assert!(again.stats.memory.reused && again.stats.memory.free_bytes.is_some());
     for width in [0, 15, 16, 31, 32, 255, 256] {
         o.gapped.band = width;
         let mut cpu = o.clone();

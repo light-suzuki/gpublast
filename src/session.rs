@@ -37,8 +37,8 @@ struct Request {
     cancel_file: Option<PathBuf>,
 }
 
-fn request(args: &Args, session: &mut search::Session<'_>, line: &str) -> Result<Value> {
-    let req: Request = serde_json::from_str(line)?;
+fn request(args: &Args, session: &mut search::Session<'_>, line: &[u8]) -> Result<Value> {
+    let req: Request = serde_json::from_slice(line)?;
     if req.op == "release" {
         session.release_device();
         return Ok(json!({"released":true}));
@@ -152,13 +152,14 @@ pub(super) fn run(args: Args) -> Result<()> {
     let load_seconds = start.elapsed().as_secs_f64();
     let mut session = search::Session::new(&database);
     let mut out = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
+    for line in io::stdin().lock().split(b'\n') {
         let line = line?;
         let start = Instant::now();
         let mut response = match request(&args, &mut session, &line) {
             Ok(result) => json!({"ok":true,"result":result}),
             Err(error) => json!({"ok":false,"error":format!("{error:#}")}),
         };
+        response["schema_version"] = json!(1);
         response["load_seconds"] = json!(load_seconds);
         response["request_seconds"] = json!(start.elapsed().as_secs_f64());
         serde_json::to_writer(&mut out, &response)?;

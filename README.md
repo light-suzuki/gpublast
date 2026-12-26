@@ -475,10 +475,11 @@ python3 scripts/benchmark.py --binary target/release/gpublast \
 
 The benchmark measures **cold process end-to-end** time. Every invocation
 loads/checks the DB, initializes CUDA/NVRTC when selected, and writes results.
-It is not a warm-resident or kernel-only benchmark. The Rust `GpuScanner` API
-can be retained across batches to reuse its DB/scratch allocation, but the CLI
-has no server/session mode yet. A synthetic exact-query fixture is not a plant
-genome or divergence/sensitivity benchmark.
+For repeated workloads see [resident CLI sessions](docs/SESSIONS.md)
+and the [Python client](python/README.md). The session benchmark separates
+process startup from later requests. See also [device checks and memory
+budgets](docs/DEVICE_CHECKS.md), [plant alignment comparisons](docs/ALIGNMENT_EVALUATION.md),
+[soft masks](docs/MASKING.md) and [annotation and locus evidence](docs/LOCUS.md).
 
 CI independently checks formatting, CPU build/tests/Clippy/CLI,
 and GPU-less CUDA host compilation plus kernel emulation. The real CUDA Rust

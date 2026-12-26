@@ -173,6 +173,8 @@ class Session:
                 if not line:
                     raise EOFError("session ended before replying")
                 reply = json.loads(line)
+                if reply.get("schema_version") != 1:
+                    raise ValueError("expected gpublast session schema 1")
                 if reply["ok"] is False:
                     raise RequestError(str(reply["error"]))
                 if reply["ok"] is not True or not isinstance(reply["result"], dict):
