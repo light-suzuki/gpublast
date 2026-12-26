@@ -1484,3 +1484,58 @@ pub fn write_sites(out: &mut dyn Write, set: &PrimerSet, reports: &[DbReport]) -
     }
     Ok(())
 }
+
+/// Emit candidate-relative sequence context without changing site or product calls.
+pub fn write_site_context(
+    out: &mut dyn Write,
+    db: &Database,
+    set: &PrimerSet,
+    report: &DbReport,
+    rules: SiteRules,
+) -> Result<()> {
+    let primers: Vec<_> = set
+        .primers
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "label": p.label, "sequence": String::from_utf8_lossy(&p.seq),
+                "binding_length": p.binding_len()
+            })
+        })
+        .collect();
+    writeln!(
+        out,
+        "{}",
+        serde_json::json!({
+            "type": "database", "schema": "site-context-v1", "db": report.label,
+            "site_rules": rules, "primers": primers, "candidate_count": report.sites.len(),
+            "checksums": db.manifest.checksums, "version": env!("CARGO_PKG_VERSION")
+        })
+    )?;
+    for site in &report.sites {
+        let meta = &db.manifest.sequences[site.subject as usize];
+        let len = set.primers[site.primer as usize].binding_len() as u64;
+        let end = site.start + len;
+        let minus = site.strand == Strand::Minus;
+        let base = |p: u64| b"ACGTN"[decode_base(db, meta.offset + p).unwrap_or(4) as usize];
+        let mut matched: Vec<_> = (site.start..end).map(base).collect();
+        // One additional base on the 5' side, without crossing a contig.
+        let upstream = if minus {
+            matched = reverse_complement(&matched);
+            (end < meta.length).then(|| complement(base(end)))
+        } else {
+            site.start.checked_sub(1).map(base)
+        };
+        writeln!(
+            out,
+            "{}",
+            serde_json::json!({
+                "type": "candidate", "primer_index": site.primer, "subject": meta.id,
+                "start": site.start + 1, "end": end, "strand": if minus { "-" } else { "+" },
+                "mismatches": site.mismatches, "three_prime_mismatches": site.three_prime,
+                "oriented_window": String::from_utf8_lossy(&matched), "upstream": upstream.map(char::from)
+            })
+        )?;
+    }
+    Ok(())
+}

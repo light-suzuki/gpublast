@@ -108,6 +108,16 @@ fn reject_uncalibrated_or_truncated_streams_before_writing() {
         &["--preset", "blastn-short", "--mode", "gapped"],
         &["--preset", "blastn-short", "--max-hits", "1"],
         &["--preset", "blastn-short", "--mask-lowercase"],
+        &["--preset", "blastn-short", "--dust"],
+        &["--preset", "blastn-short", "--mask-subject-lowercase"],
+        &["--word-size", "7", "--reward", "1", "--dust"],
+        &[
+            "--word-size",
+            "7",
+            "--reward",
+            "1",
+            "--mask-subject-lowercase",
+        ],
         &["--preset", "blastn-short", "--min-score", "8"],
         &["--preset", "blastn-short", "--max-evalue", "NaN"],
         &["--preset", "blastn-short", "--min-bitscore", "inf"],
@@ -187,7 +197,3 @@ fn presets_resolve_to_explicit_settings_and_raw_defaults_remain() {
         assert!(preset.split(|&b| b == b'\n').count() > 2);
     }
 }
-        &["--preset", "blastn-short", "--dust"],
-        &["--preset", "blastn-short", "--mask-subject-lowercase"],
-        &["--word-size", "7", "--reward", "1", "--dust"],
-        &["--word-size", "7", "--reward", "1", "--mask-subject-lowercase"],

@@ -296,6 +296,9 @@ struct PrimerArgs {
     /// Every binding site of every primer.
     #[arg(long)]
     sites: Option<PathBuf>,
+    /// Candidate context JSONL for optional offline evidence annotation.
+    #[arg(long)]
+    site_context: Option<PathBuf>,
     #[arg(long)]
     stats: Option<PathBuf>,
 }
@@ -625,17 +628,19 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
     if args.summary.is_none()
         && args.out.is_none()
         && args.sites.is_none()
+        && args.site_context.is_none()
         && args.locus_summary.is_none()
         && args.annotations.annotation_out.is_none()
     {
         bail!(
-            "give at least one of --summary, --out, --sites, --locus-summary and --annotation-out"
+            "give at least one of --summary, --out, --sites, --site-context, --locus-summary and --annotation-out"
         );
     }
     validate_outputs([
         &args.summary,
         &args.out,
         &args.sites,
+        &args.site_context,
         &args.stats,
         &args.locus_summary,
         &args.annotations.annotation_out,
@@ -663,6 +668,11 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
     let labels: Vec<_> = dbs.iter().map(|(name, _)| name.as_str()).collect();
     let mut annotations = Annotations::read(args.annotations.locus_map.as_deref(), &labels)?;
     let patterns = Patterns::new(&set.primers, site_rules)?;
+    let mut context_file = args
+        .site_context
+        .as_deref()
+        .map(|path| tempfile::NamedTempFile::new_in(output_parent(path)))
+        .transpose()?;
     let mut reports = Vec::new();
     for (label, path) in &dbs {
         let t = Instant::now();
@@ -677,12 +687,24 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
             &set,
             &patterns,
             &pcr_rules,
-            args.sites.is_some(),
+            args.sites.is_some() || context_file.is_some(),
             false,
         )?;
+        if let Some(file) = &mut context_file {
+            let mut writer = BufWriter::new(file.as_file_mut());
+            primer::write_site_context(&mut writer, &database, &set, &r, site_rules)?;
+            writer.flush()?;
+            if args.sites.is_none() {
+                r.sites.clear();
+                r.sites.shrink_to_fit();
+            }
+        }
         r.stats.load_seconds = load_seconds;
         eprintln!("{}", serde_json::to_string(&r.stats)?);
         reports.push(r);
+    }
+    if let (Some(file), Some(path)) = (context_file, &args.site_context) {
+        file.persist_noclobber(path).map_err(|e| e.error)?;
     }
     finish_primer(
         args,

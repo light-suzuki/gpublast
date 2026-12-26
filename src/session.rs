@@ -104,6 +104,7 @@ fn request(args: &Args, session: &mut search::Session<'_>, line: &[u8]) -> Resul
             if p.db.len() != 1
                 || p.out.is_some()
                 || p.sites.is_some()
+                || p.site_context.is_some()
                 || p.stats.is_some()
                 || p.summary.is_some()
                 || p.locus_summary.is_some()

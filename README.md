@@ -379,7 +379,10 @@ to match. These are the primerblast-oss "local-strict" defaults. Ambiguous DB
 bases count as mismatches. A longer primer's extra 5' bases are a tail: part
 of the product, not of the binding site. The search is exhaustive: every
 position is tested, so no binding site within the rules is missed.
-Indels in a binding site are not modelled, and no Tm or ΔG is computed.
+The scanner only models substitutions. For a separate, opt-in report on
+existing candidates, see [site evidence](docs/SITE_EVIDENCE.md). It includes
+Primer3 thermodynamic annotations and an optional local one-gap check.
+The report leaves the candidate set and product verdicts unchanged.
 
 **Products.** Every combination is considered: F on the plus strand with R on
 the minus strand (`FR`), the same locus in the other assembly orientation
