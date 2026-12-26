@@ -2,7 +2,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gpublast::{
     align::{GappedOptions, Scoring},
-    db, fasta,
+    annotation::Annotations,
+    db, fasta, locus,
     primer::{self, Enzyme, Patterns, PcrRules, PrimerSet, SiteRules},
     search::{
         self, Backend, GappedDp, Mode, Options, DEFAULT_GAPPED_TRIGGER, DEFAULT_GAPPED_X_DROP,
@@ -78,7 +79,22 @@ enum OutputFormat {
 }
 
 #[derive(Args, Debug)]
+struct AnnotationArgs {
+    /// Optional JSON reference records (targets, aliases and GFF3). See docs/LOCUS.md.
+    #[arg(long)]
+    locus_map: Option<PathBuf>,
+    /// Separate TSV of overlaps in emitted hit or listed product order.
+    #[arg(long, requires = "locus_map")]
+    annotation_out: Option<PathBuf>,
+    /// Export validated targets with canonical subject names as reusable JSON.
+    #[arg(long, requires = "locus_map")]
+    export_loci: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
 struct SearchArgs {
+    #[command(flatten)]
+    annotations: AnnotationArgs,
     #[arg(short, long)]
     db: PathBuf,
     #[arg(short, long)]
@@ -192,6 +208,14 @@ struct SearchArgs {
 
 #[derive(Args, Debug)]
 struct PrimerArgs {
+    #[command(flatten)]
+    annotations: AnnotationArgs,
+    /// Additional TSV comparing explicitly mapped loci across all references.
+    #[arg(long)]
+    locus_summary: Option<PathBuf>,
+    /// Visibility floor (bp) for the locus summary only.
+    #[arg(long, default_value_t = 0)]
+    min_visible: usize,
     /// gpublast DB. Repeat to screen several genomes; LABEL=PATH sets the
     /// label used in the output (default: the directory name).
     #[arg(short, long, required = true)]
@@ -247,8 +271,7 @@ struct PrimerArgs {
     /// Worker threads; 0 = all logical CPUs. Results do not depend on this value.
     #[arg(long, default_value_t = 0)]
     threads: usize,
-    /// One row per pair and DB: verdict, best product, digest, and whether the
-    /// best product differs between the DBs.
+    /// Candidate-only summary of independently ranked products (no locus check).
     #[arg(long)]
     summary: Option<PathBuf>,
     /// Every listed product.
@@ -432,7 +455,12 @@ fn run_search(args: SearchArgs) -> Result<()> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(args.threads)
         .build_global()?;
-    validate_outputs([&args.out, &args.stats])?;
+    validate_outputs([
+        &args.out,
+        &args.stats,
+        &args.annotations.annotation_out,
+        &args.annotations.export_loci,
+    ])?;
     let start = Instant::now();
     // Device initialization overlaps loading. `auto` skips it for a small DB
     // if no stage could use the device.
@@ -450,9 +478,18 @@ fn search_and_write(
     start: Instant,
 ) -> Result<()> {
     let database = db::load(&args.db)?;
+    let label = db_label(&args.db.to_string_lossy()).0;
+    let mut annotations = Annotations::read(args.annotations.locus_map.as_deref(), &[&label])?;
+    annotations.load(&label, &database.manifest)?;
     let queries = fasta::read_all(&args.query)?;
     let load_seconds = start.elapsed().as_secs_f64();
     let result = search::run_warm(&database, &queries, options, warm)?;
+    if let Some(path) = &args.annotations.annotation_out {
+        write_new(path, |out| annotations.write_hits(out, &label, &result))?;
+    }
+    if let Some(path) = &args.annotations.export_loci {
+        write_new(path, |out| annotations.export(out))?;
+    }
     let write_result = |out: &mut dyn Write| -> Result<()> {
         match args.format {
             OutputFormat::Tsv => search::write_tsv(out, &result),
@@ -537,10 +574,25 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
     if matches!(args.backend, Backend::Cuda) {
         bail!("CUDA support not compiled; rebuild with --features cuda. No CPU fallback was used");
     }
-    if args.summary.is_none() && args.out.is_none() && args.sites.is_none() {
-        bail!("give at least one of --summary, --out and --sites");
+    if args.summary.is_none()
+        && args.out.is_none()
+        && args.sites.is_none()
+        && args.locus_summary.is_none()
+        && args.annotations.annotation_out.is_none()
+    {
+        bail!(
+            "give at least one of --summary, --out, --sites, --locus-summary and --annotation-out"
+        );
     }
-    validate_outputs([&args.summary, &args.out, &args.sites, &args.stats])?;
+    validate_outputs([
+        &args.summary,
+        &args.out,
+        &args.sites,
+        &args.stats,
+        &args.locus_summary,
+        &args.annotations.annotation_out,
+        &args.annotations.export_loci,
+    ])?;
     let dbs: Vec<(String, PathBuf)> = args.db.iter().map(|d| db_label(d)).collect();
     for (i, (label, _)) in dbs.iter().enumerate() {
         if label.is_empty() || label.contains(char::is_whitespace) {
@@ -560,11 +612,14 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
         .map(|e| Enzyme::parse(e))
         .collect::<Result<Vec<_>>>()?;
     let set = PrimerSet::read(&args.primers, &for_all)?;
+    let labels: Vec<_> = dbs.iter().map(|(name, _)| name.as_str()).collect();
+    let mut annotations = Annotations::read(args.annotations.locus_map.as_deref(), &labels)?;
     let patterns = Patterns::new(&set.primers, site_rules)?;
     let mut reports = Vec::new();
     for (label, path) in &dbs {
         let t = Instant::now();
         let database = db::load(path)?;
+        annotations.load(label, &database.manifest)?;
         let load_seconds = t.elapsed().as_secs_f64();
         let t = Instant::now();
         let device = match args.backend {
@@ -631,6 +686,21 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
         r.stats.device_error = device_error;
         eprintln!("{}", serde_json::to_string(&r.stats)?);
         reports.push(r);
+    }
+    if let Some(path) = &args.locus_summary {
+        let resolution = locus::Resolution {
+            gap: usize::try_from(args.gel_gap)?,
+            min_visible: args.min_visible,
+        };
+        write_new(path, |out| {
+            locus::write_summary(out, &set, &reports, &annotations, resolution)
+        })?;
+    }
+    if let Some(path) = &args.annotations.annotation_out {
+        write_new(path, |out| annotations.write_products(out, &set, &reports))?;
+    }
+    if let Some(path) = &args.annotations.export_loci {
+        write_new(path, |out| annotations.export(out))?;
     }
     if let Some(path) = &args.summary {
         write_new(path, |out| primer::write_summary(out, &set, &reports))?;
