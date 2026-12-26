@@ -20,19 +20,21 @@ def gpublast(path):
             idx[(x[0], x[1], x[10])].append((min(ss, se), max(ss, se)))
     for v in idx.values():
         v.sort()
-    return idx
+    return idx, {k: max(b-a for a,b in v) for k,v in idx.items()}
 
 ref = list(blast(sys.argv[1]))
 for path in sys.argv[2:]:
-    idx = gpublast(path)
+    idx, longest = gpublast(path)
     found = strong = strong_found = 0
     for q, s, st, a, b, bits in ref:
         hs = idx.get((q, s, st), [])
         need = 0.5 * (b - a + 1)
-        lo = bisect.bisect_left(hs, (a - 100000, 0))
+        lo = bisect.bisect_left(hs, (a - longest.get((q,s,st), 0), 0))
         ok = any(min(b, y) - max(a, x) + 1 >= need for x, y in hs[lo:bisect.bisect_right(hs, (b, 1 << 62))])
         found += ok
         if bits >= 100:
             strong += 1
             strong_found += ok
-    print(f"{path}: {found}/{len(ref)} ({found/len(ref):.1%}) of BLAST hits; bitscore>=100: {strong_found}/{strong} ({strong_found/max(strong,1):.1%})")
+    def fraction(n, total):
+        return f"{n}/{total} ({n/total:.6%})" if total else "0/0 (undefined)"
+    print(f"{path}: subject50 {fraction(found,len(ref))} of BLAST hits; bitscore>=100: {fraction(strong_found,strong)}")

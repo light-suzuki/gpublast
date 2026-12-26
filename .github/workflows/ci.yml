@@ -30,10 +30,14 @@ jobs:
       - run: cargo build --locked --release
       - run: python3 scripts/smoke_test.py --binary target/release/gpublast
       - run: python3 scripts/benchmark.py --binary target/release/gpublast --out benchmark.json
+      - run: python3 scripts/genome_eval/benchmark.py --binary target/release/gpublast --out alignment
+      - run: python3 scripts/genome_eval/test_quality.py alignment/report.json
       - uses: actions/upload-artifact@v4
         with:
           name: cpu-benchmark
-          path: benchmark.json
+          path: |
+            benchmark.json
+            alignment/report.json
 
   cuda-host-check:
     # Explicit CUDA bindings + dynamic loading: compile the host without nvcc/GPU.
