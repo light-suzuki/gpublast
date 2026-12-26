@@ -97,6 +97,12 @@ struct SearchArgs {
     /// Lowercase query bases may extend alignments but cannot initiate seeds.
     #[arg(long)]
     mask_lowercase: bool,
+    /// Soft-mask low-complexity query windows with the DUST-style triplet policy.
+    #[arg(long)]
+    dust: bool,
+    /// Exclude lowercase reference bases from seeding (requires a v2 database).
+    #[arg(long)]
+    mask_subject_lowercase: bool,
     /// Global pre-extension limit. Exceeding it is an error, never silent truncation.
     #[arg(long, default_value_t = 1_000_000)]
     max_seeds: usize,
@@ -321,6 +327,9 @@ fn run_db(command: DbCommand) -> Result<()> {
                 d.packed.len(),
                 d.ambiguity.len()
             );
+            if let Some(bits) = &d.lowercase {
+                println!("lowercase bytes: {}", bits.len());
+            }
             println!(
                 "integrity: structure OK; checksums {}",
                 if d.manifest.checksums.is_some() {
@@ -386,6 +395,8 @@ fn run_search(args: SearchArgs) -> Result<()> {
         strand: args.strand,
         word_size: args.word_size,
         mask_lowercase: args.mask_lowercase,
+        dust: args.dust,
+        mask_subject_lowercase: args.mask_subject_lowercase,
         max_seeds: args.max_seeds,
         seed_batch: args.seed_batch,
         fair_hits: args.fair_hits,
@@ -465,6 +476,8 @@ fn search_and_write(
         "gapped_x_drop": args.gapped_x_drop.0,
         "gapped_trigger": args.gapped_trigger, "keep_contained": args.keep_contained,
         "max_word_occurrences": args.max_word_occurrences,
+        "mask_lowercase": args.mask_lowercase, "dust": args.dust,
+        "mask_subject_lowercase": args.mask_subject_lowercase,
         "load_seconds": load_seconds, "total_seconds": start.elapsed().as_secs_f64(),
         "search": result.stats,
     });

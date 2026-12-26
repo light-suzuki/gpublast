@@ -9,7 +9,7 @@ always chosen by the user; `--backend auto` asks for the per-stage rules of
 from validation status; see the benchmark records in this directory.
 
 ```text
-FASTA / gzip -> validated 2-bit DB + ambiguity bitset + contig metadata
+FASTA / gzip -> validated 2-bit DB + ambiguity and lowercase bitsets + contig metadata
                              |
 queries -> forward / reverse complement -> sorted packed-k-mer dictionary (CSR)
                              |                         [parallel build + sort]
@@ -253,7 +253,7 @@ loop over 3 fixtures × 24 option sets × 1 and 7 threads.
 
 ## I/O and observability
 
-New DBs include optional v1-compatible BLAKE3 payload checksums. All DB loads
+Version 2 DBs include BLAKE3 checksums for all three payloads. All DB loads
 validate structure/lengths and available checksums. Query input is still fully
 materialized; the builder streams records but not individual contig chunks.
 Results are fully computed before a no-clobber output file is published.

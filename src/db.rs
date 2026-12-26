@@ -9,10 +9,11 @@ use std::{
 };
 
 pub const FORMAT_NAME: &str = "gpublast-db";
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 const MANIFEST: &str = "manifest.json";
 const SEQ2: &str = "sequences.2bit";
 const AMB: &str = "ambiguity.bitset";
+const SOFT: &str = "lowercase.bitset";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SequenceMeta {
@@ -26,6 +27,8 @@ pub struct SequenceMeta {
 pub struct Checksums {
     pub sequences_blake3: String,
     pub ambiguity_blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lowercase_blake3: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,13 +49,17 @@ pub struct Database {
     pub manifest: Manifest,
     pub packed: Vec<u8>,
     pub ambiguity: Vec<u8>,
+    /// None on v1, whose input case was discarded.
+    pub lowercase: Option<Vec<u8>>,
 }
 
 struct PackedWriters {
     seq: BufWriter<File>,
     amb: BufWriter<File>,
+    soft: BufWriter<File>,
     seq_byte: u8,
     amb_byte: u8,
+    soft_byte: u8,
     total: u64,
 }
 
@@ -62,6 +69,9 @@ impl PackedWriters {
         self.seq_byte |= code.unwrap_or(0) << (6 - 2 * (self.total % 4));
         if code.is_none() {
             self.amb_byte |= 1 << (7 - (self.total % 8));
+        }
+        if raw.is_ascii_lowercase() {
+            self.soft_byte |= 1 << (7 - (self.total % 8));
         }
         self.total = self
             .total
@@ -74,6 +84,8 @@ impl PackedWriters {
         if self.total.is_multiple_of(8) {
             self.amb.write_all(&[self.amb_byte])?;
             self.amb_byte = 0;
+            self.soft.write_all(&[self.soft_byte])?;
+            self.soft_byte = 0;
         }
         Ok(())
     }
@@ -84,11 +96,14 @@ impl PackedWriters {
         }
         if !self.total.is_multiple_of(8) {
             self.amb.write_all(&[self.amb_byte])?;
+            self.soft.write_all(&[self.soft_byte])?;
         }
         self.seq.flush()?;
         self.amb.flush()?;
+        self.soft.flush()?;
         self.seq.get_ref().sync_all()?;
         self.amb.get_ref().sync_all()?;
+        self.soft.get_ref().sync_all()?;
         Ok(self.total)
     }
 }
@@ -123,8 +138,10 @@ fn build_inner(input: &Path, output: &Path) -> Result<Manifest> {
     let mut writers = PackedWriters {
         seq: BufWriter::new(File::create(output.join(SEQ2))?),
         amb: BufWriter::new(File::create(output.join(AMB))?),
+        soft: BufWriter::new(File::create(output.join(SOFT))?),
         seq_byte: 0,
         amb_byte: 0,
+        soft_byte: 0,
         total: 0,
     };
     let mut sequences = Vec::new();
@@ -150,11 +167,12 @@ fn build_inner(input: &Path, output: &Path) -> Result<Manifest> {
         sequence_count: sequences.len(),
         sequences,
         notes: vec![
-            "U is normalized to T; IUPAC ambiguity is non-seeding and exports as N.".into(),
+            "Case retained. U normalizes to T, ambiguity is non-seeding and exports as N.".into(),
         ],
         checksums: Some(Checksums {
             sequences_blake3: hash_file(&output.join(SEQ2))?,
             ambiguity_blake3: hash_file(&output.join(AMB))?,
+            lowercase_blake3: Some(hash_file(&output.join(SOFT))?),
         }),
     };
     let mut file = BufWriter::new(File::create(output.join("manifest.json.tmp"))?);
@@ -168,8 +186,16 @@ fn build_inner(input: &Path, output: &Path) -> Result<Manifest> {
 }
 
 pub fn validate_manifest(m: &Manifest) -> Result<()> {
-    if m.format != FORMAT_NAME || m.version != FORMAT_VERSION {
+    if m.format != FORMAT_NAME || !matches!(m.version, 1 | FORMAT_VERSION) {
         bail!("unsupported database format: {} v{}", m.format, m.version);
+    }
+    if m.version == 2
+        && m.checksums
+            .as_ref()
+            .and_then(|c| c.lowercase_blake3.as_ref())
+            .is_none()
+    {
+        bail!("missing v2 lowercase checksum");
     }
     if m.total_bases == 0 || m.sequences.is_empty() || m.sequence_count != m.sequences.len() {
         bail!("invalid sequence count or empty database");
@@ -210,15 +236,22 @@ pub fn load(root: &Path) -> Result<Database> {
     let expected_amb = manifest.total_bases.div_ceil(8);
     if fs::metadata(root.join(SEQ2))?.len() != expected_seq
         || fs::metadata(root.join(AMB))?.len() != expected_amb
+        || (manifest.version == 2 && fs::metadata(root.join(SOFT))?.len() != expected_amb)
     {
         bail!("database payload size does not match manifest");
     }
     usize::try_from(expected_seq).context("database exceeds host address space")?;
     let packed = fs::read(root.join(SEQ2))?;
     let ambiguity = fs::read(root.join(AMB))?;
+    let lowercase = (manifest.version == 2)
+        .then(|| fs::read(root.join(SOFT)))
+        .transpose()?;
     if let Some(c) = &manifest.checksums {
         if blake3::hash(&packed).to_hex().as_str() != c.sequences_blake3
             || blake3::hash(&ambiguity).to_hex().as_str() != c.ambiguity_blake3
+            || lowercase.as_ref().is_some_and(|bits| {
+                Some(blake3::hash(bits).to_hex().as_str()) != c.lowercase_blake3.as_deref()
+            })
         {
             bail!("database checksum mismatch; rebuild or restore the database");
         }
@@ -227,11 +260,16 @@ pub fn load(root: &Path) -> Result<Database> {
         manifest,
         packed,
         ambiguity,
+        lowercase,
     })
 }
 
 pub fn decode_base(db: &Database, pos: u64) -> Option<u8> {
-    if pos >= db.manifest.total_bases || is_ambiguous(db, pos) {
+    decode_with_mask(db, pos, &db.ambiguity)
+}
+
+pub(crate) fn decode_with_mask(db: &Database, pos: u64, mask: &[u8]) -> Option<u8> {
+    if pos >= db.manifest.total_bases || bit_set(mask, pos) {
         return None;
     }
     db.packed
@@ -240,8 +278,11 @@ pub fn decode_base(db: &Database, pos: u64) -> Option<u8> {
 }
 
 pub fn is_ambiguous(db: &Database, pos: u64) -> bool {
-    db.ambiguity
-        .get((pos / 8) as usize)
+    bit_set(&db.ambiguity, pos)
+}
+
+fn bit_set(bits: &[u8], pos: u64) -> bool {
+    bits.get((pos / 8) as usize)
         .is_none_or(|b| ((b >> (7 - pos % 8)) & 1) != 0)
 }
 
@@ -266,7 +307,12 @@ pub fn export_fasta(root: &Path, output: &Path, width: usize) -> Result<()> {
                 s.description
             )?;
             for i in 0..s.length {
-                out.write_all(&[b"ACGTN"[decode_base(&db, s.offset + i).unwrap_or(4) as usize]])?;
+                let pos = s.offset + i;
+                let mut base = b"ACGTN"[decode_base(&db, pos).unwrap_or(4) as usize];
+                if db.lowercase.as_ref().is_some_and(|bits| bit_set(bits, pos)) {
+                    base.make_ascii_lowercase();
+                }
+                out.write_all(&[base])?;
                 if (i + 1).is_multiple_of(width as u64) {
                     out.write_all(b"\n")?;
                 }

@@ -267,6 +267,8 @@ Gapped search (GPU seeding and gapped DP; ungapped pre-pass and bookkeeping on t
 | `--strand plus\|minus\|both` | Default `both`; coordinates refer to the original query |
 | `--word-size 1..32` | Contiguous exact seed length; no minimizers or spaced seeds |
 | `--mask-lowercase` | Lowercase query positions cannot seed, but can extend |
+| `--dust` | Soft-mask low-complexity query windows using repeated triplets |
+| `--mask-subject-lowercase` | Soft-mask lowercase reference bases (v2 databases) |
 | `--max-seeds` | Default 1,000,000 globally; overflow is an error, not truncation |
 | `--seed-batch` | Up to 67,108,864 expanded seeds per extension batch by default. A larger single strand fails before expansion and reports the required record bytes. |
 | `--fair-hits` | Share the global output cap in rounds of one best remaining hit per query in lexical order. The default keeps the original sorted prefix. |
@@ -323,8 +325,10 @@ All queries are currently held in host memory. The DB builder reads one FASTA
 record at a time, so the largest contig still occupies host memory. `max-seeds`
 bounds candidate count, not all host memory. Repetitive references can exceed
 that budget; raising the word size or the explicit limit is a user decision,
-not an automatic policy. Subject lowercase is not retained as a soft mask in
-v1; this option is query-side masking, not DUST/low-complexity detection.
+not an automatic policy. All masking options default to off. New databases
+preserve case on FASTA export. Rebuild a v1 database from the original FASTA
+to use reference masking. See the [masking policy and evaluation](docs/MASKING.md)
+and [database format](docs/DATABASE_FORMAT.md).
 
 For a memory-constrained run, start with the default global seed guard,
 `--seed-batch 250000 --max-hits-per-query 100 --fair-hits`. The hit limits

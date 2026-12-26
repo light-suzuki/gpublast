@@ -68,7 +68,7 @@ Rust/CPU, CUDA host and real-GPU gates passed on WSL2 with an RTX 5060 Ti
 - [ ] Primer mode: optional thermodynamic gate (binding Tm, 3' ΔG) and
   indel-tolerant binding sites; dimer checks for multiplex pools; GFF3 gene
   names on products; `--max-mismatches` per primer end.
-- [ ] DUST/low-complexity detection and persistent reference soft masking.
+- [x] DUST-style query masking and persistent reference soft masking (DB v2).
 - [ ] Two-hit/window filtering with a measured sensitivity trade-off.
 - [ ] Fully inspectable sensitivity suite: divergence, indels, repeats, long queries.
 - [ ] Compare query dictionary scan versus reference-side index designs.
