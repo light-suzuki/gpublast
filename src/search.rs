@@ -70,6 +70,11 @@ pub struct Options {
     pub word_size: usize,
     pub mask_lowercase: bool,
     pub max_seeds: usize,
+    /// Hard limit per extension batch. A strand cannot be split without
+    /// changing containment semantics.
+    pub seed_batch: usize,
+    /// Round-robin allocation of the global hit budget, in query-ID order.
+    pub fair_hits: bool,
     pub max_hits: usize,
     /// Keep at most this many best hits per query before the global cap.
     pub max_hits_per_query: Option<usize>,
@@ -105,6 +110,8 @@ impl Default for Options {
             word_size: 11,
             mask_lowercase: false,
             max_seeds: 1_000_000,
+            seed_batch: SEED_BATCH,
+            fair_hits: false,
             max_hits: 10_000,
             max_hits_per_query: None,
             min_score: 20,
@@ -136,6 +143,7 @@ impl Options {
             bail!("word size must be in 1..=32");
         }
         if self.max_seeds == 0
+            || self.seed_batch == 0
             || self.max_hits == 0
             || self.max_hits_per_query == Some(0)
             || self.max_word_occurrences == Some(0)
@@ -215,6 +223,10 @@ pub struct Stats {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub masked_word_occurrences: Option<usize>,
     pub seed_count: usize,
+    pub largest_seed_batch: usize,
+    pub estimated_seed_buffer_bytes: usize,
+    pub candidate_record_bytes: usize,
+    pub fair_hits: bool,
     pub extensions: usize,
     pub total_hits: usize,
     pub emitted_hits: usize,
@@ -1168,9 +1180,47 @@ fn loop_pools(threads: usize, prep: bool) -> Result<LoopPools> {
     })
 }
 
-/// Seeds generated and extended at a time, at most (a single oriented query
-/// with more seeds is one batch).
-const SEED_BATCH: usize = 1 << 26;
+pub const SEED_BATCH: usize = 1 << 26;
+
+/// Per group, return the count after the per-query cap and after both caps.
+/// Find the number of complete allocation rounds without walking each hit.
+pub fn allocate_hits(sizes: &[usize], options: &Options) -> Vec<(usize, usize)> {
+    let per_query = options.max_hits_per_query.unwrap_or(usize::MAX);
+    let mut remaining = options.max_hits;
+    let mut rounds = 0;
+    if options.fair_hits && !sizes.is_empty() {
+        let mut hi = sizes
+            .iter()
+            .copied()
+            .max()
+            .unwrap()
+            .min(per_query)
+            .min(remaining);
+        while rounds < hi {
+            let mid = rounds + (hi - rounds).div_ceil(2);
+            let cost = sizes.iter().fold(0u128, |sum, &n| sum + n.min(mid) as u128);
+            if cost <= remaining as u128 {
+                rounds = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        remaining -= sizes.iter().map(|&n| n.min(rounds)).sum::<usize>();
+    }
+    sizes
+        .iter()
+        .map(|&n| {
+            let count = n.min(per_query);
+            let extra = if options.fair_hits {
+                usize::from(count > rounds && remaining > 0)
+            } else {
+                count.min(remaining)
+            };
+            remaining -= extra;
+            (count, count.min(rounds) + extra)
+        })
+        .collect()
+}
 
 /// Contiguous ranges of oriented queries with at most `budget` seeds each
 /// (or a single query).
@@ -1178,7 +1228,7 @@ fn seed_batches(per_query: &[usize], budget: usize) -> Vec<Range<usize>> {
     let mut batches = Vec::new();
     let (mut start, mut sum) = (0, 0usize);
     for (o, &n) in per_query.iter().enumerate() {
-        if o > start && sum + n > budget {
+        if o > start && n > budget - sum {
             batches.push(start..o);
             (start, sum) = (o, 0);
         }
@@ -1421,11 +1471,30 @@ pub fn run_warm(
     drop(raw);
     let query_words = seed::QueryWords::new(&index);
     let per_query = query_words.seed_counts(&matches);
-    let seed_count: usize = per_query.iter().sum();
+    let seed_count = per_query
+        .iter()
+        .try_fold(0usize, |sum, &n| sum.checked_add(n))
+        .ok_or_else(|| seed::seed_limit_error(options.max_seeds))?;
     if seed_count > options.max_seeds {
         return Err(seed::seed_limit_error(options.max_seeds));
     }
-    let batches = seed_batches(&per_query, SEED_BATCH);
+    if let Some((i, n)) = per_query
+        .iter()
+        .enumerate()
+        .find(|(_, n)| **n > options.seed_batch)
+    {
+        bail!("query {} needs {n} seeds on one strand ({} bytes of seed records); --seed-batch is {}. Increase --seed-batch only if memory permits or split the input; no partial output",
+            index.oriented[i].query + 1, n.saturating_mul(std::mem::size_of::<Seed>()), options.seed_batch);
+    }
+    let batches = seed_batches(&per_query, options.seed_batch);
+    let largest_seed_batch = batches
+        .iter()
+        .map(|r| per_query[r.clone()].iter().sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    let estimated_seed_buffer_bytes = largest_seed_batch
+        .saturating_mul(batches.len().min(2))
+        .saturating_mul(std::mem::size_of::<Seed>());
     let mut seed_seconds = start.elapsed().as_secs_f64();
     let start = Instant::now();
     let ctx = Context {
@@ -1625,43 +1694,47 @@ pub fn run_warm(
     seed_seconds += generation;
     let extension_seconds = start.elapsed().as_secs_f64() - generation;
     let start = Instant::now();
+    let candidate_record_bytes = candidates
+        .capacity()
+        .saturating_mul(std::mem::size_of::<Candidate>())
+        .saturating_add(candidates.iter().map(|c| c.cigar.len()).sum::<usize>());
     candidates.par_sort_unstable_by(Candidate::order);
     candidates.dedup_by(|a, b| a.order(b) == Ordering::Equal);
     let total_hits = candidates.len();
     // Account for entirely omitted queries before either cap discards their rows.
     let mut truncated_queries = Vec::new();
-    let per_query_cap = options.max_hits_per_query.unwrap_or(usize::MAX);
-    if total_hits > options.max_hits.min(per_query_cap) {
-        let mut remaining = options.max_hits;
-        for group in candidates.chunk_by(|a, b| a.query_rank == b.query_rank) {
-            let after_query_cap = group.len().min(per_query_cap);
-            let emitted_hits = after_query_cap.min(remaining);
-            remaining -= emitted_hits;
-            if emitted_hits < group.len() {
+    if total_hits
+        > options
+            .max_hits
+            .min(options.max_hits_per_query.unwrap_or(usize::MAX))
+    {
+        let sizes: Vec<_> = candidates
+            .chunk_by(|a, b| a.query_rank == b.query_rank)
+            .map(|g| g.len())
+            .collect();
+        let caps = allocate_hits(&sizes, options);
+        let mut offset = 0;
+        let mut write = 0;
+        for (size, (per_query, emitted)) in sizes.into_iter().zip(caps) {
+            if emitted < size {
                 truncated_queries.push(QueryTruncation {
-                    query_number: group[0].query as usize + 1,
-                    total_hits: group.len(),
-                    emitted_hits,
-                    dropped_by_query_cap: group.len() - after_query_cap,
-                    dropped_by_global_cap: after_query_cap - emitted_hits,
+                    query_number: candidates[offset].query as usize + 1,
+                    total_hits: size,
+                    emitted_hits: emitted,
+                    dropped_by_query_cap: size - per_query,
+                    dropped_by_global_cap: per_query - emitted,
                 });
             }
-        }
-    }
-    if let Some(limit) = options.max_hits_per_query {
-        // Sorted by query first, so each query's best hits are contiguous.
-        let mut current = None;
-        let mut kept = 0usize;
-        candidates.retain(|c| {
-            if current != Some(c.query_rank) {
-                current = Some(c.query_rank);
-                kept = 0;
+            if write != offset {
+                for i in 0..emitted {
+                    candidates.swap(write + i, offset + i);
+                }
             }
-            kept += 1;
-            kept <= limit
-        });
+            offset += size;
+            write += emitted;
+        }
+        candidates.truncate(write);
     }
-    candidates.truncate(options.max_hits);
     let hits: Vec<Hit> = candidates
         .into_par_iter()
         .map(|c| ctx.materialize(c))
@@ -1672,6 +1745,10 @@ pub fn run_warm(
         masked_words: options.max_word_occurrences.map(|_| masking.words),
         masked_word_occurrences: options.max_word_occurrences.map(|_| masking.occurrences),
         seed_count,
+        largest_seed_batch,
+        estimated_seed_buffer_bytes,
+        candidate_record_bytes,
+        fair_hits: options.fair_hits,
         extensions,
         total_hits,
         emitted_hits: hits.len(),

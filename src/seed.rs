@@ -578,10 +578,9 @@ impl QueryWords {
         (0..self.starts.len() - 1)
             .into_par_iter()
             .map(|o| {
-                self.of(o)
-                    .iter()
-                    .map(|&(_, id)| matches.of(id as usize).len())
-                    .sum()
+                self.of(o).iter().fold(0usize, |n, &(_, id)| {
+                    n.saturating_add(matches.of(id as usize).len())
+                })
             })
             .collect()
     }
@@ -642,6 +641,23 @@ pub fn scan_cpu_matches(db: &Database, index: &QueryIndex, limit: usize) -> Resu
     }
     let k = index.k as u64;
     let mask = word_mask(index.k);
+    // Charge matches in blocks across all contigs. At most one unfinished
+    // block per active worker can be ahead of the shared counter.
+    const BLOCK: usize = 1024;
+    let remaining = std::sync::atomic::AtomicUsize::new(limit);
+    let reserve = |amount| -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut old = remaining.load(Relaxed);
+        loop {
+            let new = old
+                .checked_sub(amount)
+                .ok_or_else(|| seed_limit_error(limit))?;
+            match remaining.compare_exchange_weak(old, new, Relaxed, Relaxed) {
+                Ok(_) => return Ok(()),
+                Err(actual) => old = actual,
+            }
+        }
+    };
     let parts = scan_tasks(db, k, SCAN_CHUNK)
         .par_iter()
         .map(|&(subject, start, end)| -> Result<Vec<RawMatch>> {
@@ -659,13 +675,14 @@ pub fn scan_cpu_matches(db: &Database, index: &QueryIndex, limit: usize) -> Resu
                 valid = (valid + 1).min(index.k);
                 if valid == index.k {
                     if let Some(id) = index.find(key) {
-                        if hits.len() >= limit {
-                            return Err(seed_limit_error(limit));
-                        }
                         hits.push((id as u32, subject as u32, local + 1 - k));
+                        if hits.len().is_multiple_of(BLOCK) {
+                            reserve(BLOCK)?;
+                        }
                     }
                 }
             }
+            reserve(hits.len() % BLOCK)?;
             Ok(hits)
         })
         .collect::<Result<Vec<_>>>()?;

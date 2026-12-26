@@ -237,6 +237,69 @@ fn window_matches_definition_at_edges() {
 }
 
 #[test]
+fn bounded_pairing_matches_uncapped_ties_and_counts() {
+    let (_, set) = fixture(11);
+    let pair = &set.pairs[0];
+    let mut sites = Vec::new();
+    for (id, strand, offset) in [
+        (pair.forward, Strand::Plus, 0),
+        (pair.reverse, Strand::Minus, 120),
+    ] {
+        for i in 0..40 {
+            sites.push(primer::Site {
+                primer: id as u32,
+                strand,
+                subject: 0,
+                start: offset + i,
+                mismatches: (i % 3) as u8,
+                three_prime: 0,
+            });
+        }
+    }
+    sites.sort();
+    let full = primer::amplify(
+        &set,
+        &sites,
+        &PcrRules {
+            max_products_per_pair: usize::MAX,
+            ..Default::default()
+        },
+    );
+    let short = primer::amplify(
+        &set,
+        &sites,
+        &PcrRules {
+            max_products_per_pair: 3,
+            ..Default::default()
+        },
+    );
+    assert!(full[0].total > 1000);
+    for (a, b) in full.iter().zip(short) {
+        assert_eq!(
+            (
+                a.total,
+                a.perfect,
+                a.comigrating,
+                a.comigrating_mismatches,
+                a.verdict
+            ),
+            (
+                b.total,
+                b.perfect,
+                b.comigrating,
+                b.comigrating_mismatches,
+                b.verdict
+            )
+        );
+        let coords = |p: &primer::Product| (p.start, p.end, p.orientation);
+        assert_eq!(
+            a.products.iter().take(3).map(coords).collect::<Vec<_>>(),
+            b.products.iter().map(coords).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn products_match_brute_force_pairing() {
     let (subjects, set) = fixture(11);
     let (_tmp, db) = database(&subjects);

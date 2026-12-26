@@ -268,6 +268,8 @@ Gapped search (GPU seeding and gapped DP; ungapped pre-pass and bookkeeping on t
 | `--word-size 1..32` | Contiguous exact seed length; no minimizers or spaced seeds |
 | `--mask-lowercase` | Lowercase query positions cannot seed, but can extend |
 | `--max-seeds` | Default 1,000,000 globally; overflow is an error, not truncation |
+| `--seed-batch` | Up to 67,108,864 expanded seeds per extension batch by default. A larger single strand fails before expansion and reports the required record bytes. |
+| `--fair-hits` | Share the global output cap in rounds of one best remaining hit per query in lexical order. The default keeps the original sorted prefix. |
 | `--max-hits` | Default 10,000 globally after filtering/sorting; truncation is reported |
 | `--reward / --penalty` | Positive magnitudes; defaults +2 / -3 |
 | `--gap-open / --gap-extend` | Positive costs; defaults 5 / 2, length L costs open+(L-1)×extend |
@@ -323,6 +325,17 @@ bounds candidate count, not all host memory. Repetitive references can exceed
 that budget; raising the word size or the explicit limit is a user decision,
 not an automatic policy. Subject lowercase is not retained as a soft mask in
 v1; this option is query-side masking, not DUST/low-complexity detection.
+
+For a memory-constrained run, start with the default global seed guard,
+`--seed-batch 250000 --max-hits-per-query 100 --fair-hits`. The hit limits
+apply after extension. With fewer slots than queries, even fair allocation
+can omit queries. Check `truncated_queries` for their input numbers.
+`estimated_seed_buffer_bytes` covers the largest seed batch and a second
+buffer when preparation overlaps extension. `candidate_record_bytes` counts
+the final candidate vector capacity and CIGAR bytes before deduplication.
+These estimates exclude raw matches, DP, sorting and other process memory.
+Product reporting keeps a bounded list and revisits pairings when needed
+to count all products near the best size, including those outside the list.
 
 ## Primer pairs: in-silico PCR and CAPS screening
 

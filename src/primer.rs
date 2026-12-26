@@ -1028,7 +1028,7 @@ fn pcr(
     b: usize,
     orientation: Orientation,
     rules: &PcrRules,
-    out: &mut Vec<Product>,
+    emit: &mut dyn FnMut(Product),
 ) {
     let (pa, pb) = (&set.primers[a], &set.primers[b]);
     let (la, lb) = (pa.binding_len() as i64, pb.binding_len() as i64);
@@ -1054,7 +1054,7 @@ fn pcr(
                 break;
             }
             let end = r.start + lb as u64;
-            out.push(Product {
+            emit(Product {
                 orientation,
                 subject: l.subject,
                 start: l.start,
@@ -1099,33 +1099,57 @@ pub fn amplify(set: &PrimerSet, sites: &[Site], rules: &PcrRules) -> Vec<PairRes
                     (r, r, Orientation::RR),
                 ]
             };
-            let mut repeat = false;
+            let repeat = over[f] || over[r];
+            let visit = |emit: &mut dyn FnMut(Product)| {
+                for &(a, b, o) in combos {
+                    if !over[a] && !over[b] {
+                        pcr(set, sites, a, b, o, rules, emit);
+                    }
+                }
+            };
+            // Bound retained products even when millions of pairings are possible.
+            // Stable sorts preserve the original enumeration order for rank ties.
+            let limit = rules.max_products_per_pair;
             let mut products = Vec::new();
-            for &(a, b, o) in combos {
-                if over[a] || over[b] {
-                    repeat = true;
+            let (mut total, mut perfect) = (0, 0);
+            visit(&mut |p| {
+                total += 1;
+                perfect += usize::from(p.mismatches() == 0);
+                products.push(p);
+                if products.len() >= limit.saturating_add(limit.max(256)) {
+                    products.sort_by_key(Product::rank);
+                    products.truncate(limit);
+                }
+            });
+            products.sort_by_key(Product::rank);
+            let mut comigrating = 0;
+            let mut comigrating_mismatches = None;
+            if let Some(best) = products.first() {
+                let mut skipped_best = false;
+                let mut count = |p: Product| {
+                    if !skipped_best && p.rank() == best.rank() && p.end == best.end {
+                        skipped_best = true;
+                    } else if p.size.abs_diff(best.size) < rules.gel_gap {
+                        comigrating += 1;
+                        comigrating_mismatches = Some(
+                            p.mismatches()
+                                .min(comigrating_mismatches.unwrap_or(u32::MAX)),
+                        );
+                    }
+                };
+                if products.len() == total {
+                    products.iter().copied().for_each(count);
                 } else {
-                    pcr(set, sites, a, b, o, rules, &mut products);
+                    visit(&mut count);
                 }
             }
-            products.sort_by_key(Product::rank);
-            let total = products.len();
-            let perfect = products.iter().filter(|p| p.mismatches() == 0).count();
-            let near: Vec<u32> = match products.first() {
-                Some(best) => products[1..]
-                    .iter()
-                    .filter(|p| p.size.abs_diff(best.size) < rules.gel_gap)
-                    .map(Product::mismatches)
-                    .collect(),
-                None => Vec::new(),
-            };
             let verdict = if repeat {
                 Verdict::Repeat
             } else if total == 0 {
                 Verdict::None
             } else if total == 1 {
                 Verdict::Single
-            } else if near.is_empty() {
+            } else if comigrating == 0 {
                 Verdict::Separable
             } else {
                 Verdict::Ambiguous
@@ -1135,8 +1159,8 @@ pub fn amplify(set: &PrimerSet, sites: &[Site], rules: &PcrRules) -> Vec<PairRes
                 products,
                 total,
                 perfect,
-                comigrating: near.len(),
-                comigrating_mismatches: near.iter().copied().min(),
+                comigrating,
+                comigrating_mismatches,
                 verdict,
                 sites: [counts[f], counts[r]],
             }

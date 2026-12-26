@@ -100,6 +100,12 @@ struct SearchArgs {
     /// Global pre-extension limit. Exceeding it is an error, never silent truncation.
     #[arg(long, default_value_t = 1_000_000)]
     max_seeds: usize,
+    /// Hard limit on seeds per extension batch. Oversized strands fail before expansion.
+    #[arg(long, default_value_t = search::SEED_BATCH)]
+    seed_batch: usize,
+    /// Share the global cap in rounds, best remaining hit per query in lexical order.
+    #[arg(long)]
+    fair_hits: bool,
     /// Global post-filter output cap. Statistics list affected input
     /// record numbers, including queries with no rows left after truncation.
     #[arg(long, default_value_t = 10_000)]
@@ -368,6 +374,8 @@ fn run_search(args: SearchArgs) -> Result<()> {
         word_size: args.word_size,
         mask_lowercase: args.mask_lowercase,
         max_seeds: args.max_seeds,
+        seed_batch: args.seed_batch,
+        fair_hits: args.fair_hits,
         max_hits: args.max_hits,
         max_hits_per_query: (args.max_hits_per_query > 0).then_some(args.max_hits_per_query),
         min_score: args.min_score,
