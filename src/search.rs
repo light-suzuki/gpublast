@@ -1393,6 +1393,73 @@ pub fn run_warm(
     options: &Options,
     warm: &Warm,
 ) -> Result<SearchResult> {
+    run_inner(&mut Session::new(db), queries, options, warm)
+}
+
+/// Sequential requests share a single immutable DB and at most one device cache.
+pub struct Session<'db> {
+    db: &'db Database,
+    #[cfg(feature = "cuda")]
+    scanner: Option<((usize, usize, bool), crate::cuda::GpuScanner)>,
+}
+
+impl<'db> Session<'db> {
+    pub fn new(db: &'db Database) -> Self {
+        Self {
+            db,
+            #[cfg(feature = "cuda")]
+            scanner: None,
+        }
+    }
+    pub fn run(&mut self, queries: &[FastaRecord], options: &Options) -> Result<SearchResult> {
+        run_inner(self, queries, options, &Warm::default())
+    }
+    pub fn database(&self) -> &'db Database {
+        self.db
+    }
+    pub fn release_device(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.scanner = None;
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn primer_sites(
+        &mut self,
+        patterns: &crate::primer::Patterns,
+        device: usize,
+        tile: usize,
+        plan: &mut crate::memory::MemoryPlan,
+    ) -> Result<(Vec<crate::primer::RawSite>, f64)> {
+        let key = (device, tile, false);
+        let start = Instant::now();
+        if self.scanner.as_ref().is_some_and(|(k, _)| *k != key) {
+            self.scanner = None;
+        }
+        // The retained search buffers share the same packed database.
+        plan.database_bytes = plan.database_bytes.saturating_add(tile as u64 * 16 + 4);
+        plan.reused = self.scanner.is_some();
+        plan.admit()?;
+        let gpu = match self.scanner.take() {
+            Some((_, gpu)) => gpu,
+            None => crate::cuda::GpuScanner::new(self.db, device, tile)?,
+        };
+        let init = start.elapsed().as_secs_f64();
+        let (sites, setup) =
+            crate::cuda::primer_sites_inner(self.db, patterns, device, tile, plan, Some(&gpu))?;
+        self.scanner = Some((key, gpu));
+        Ok((sites, init + setup))
+    }
+}
+
+fn run_inner(
+    session: &mut Session<'_>,
+    queries: &[FastaRecord],
+    options: &Options,
+    warm: &Warm,
+) -> Result<SearchResult> {
+    let db = session.db;
     options.validate()?;
     // Keep all raw-score arithmetic comfortably within i64, even for long queries.
     if queries
@@ -1469,6 +1536,19 @@ pub fn run_warm(
     if options.mask_subject_lowercase {
         memory.database_bytes += db.ambiguity.len() as u64;
     }
+    #[cfg(feature = "cuda")]
+    let key = (
+        options.device,
+        options.scan_tile,
+        options.mask_subject_lowercase,
+    );
+    #[cfg(feature = "cuda")]
+    {
+        if session.scanner.as_ref().is_some_and(|(k, _)| *k != key) {
+            session.release_device();
+        }
+        memory.reused = session.scanner.is_some();
+    }
     let usable = |device: &mut Device,
                   auto: &mut Option<AutoChoice>,
                   plan: &mut crate::memory::MemoryPlan| match device.ready(plan) {
@@ -1489,9 +1569,13 @@ pub fn run_warm(
         }
     };
     #[cfg(feature = "cuda")]
-    let mut scanner: Option<crate::cuda::GpuScanner> = None;
+    let mut scanner = if scan_on_device {
+        session.scanner.take().map(|(_, gpu)| gpu)
+    } else {
+        None
+    };
     #[cfg(feature = "cuda")]
-    if scan_on_device {
+    if scan_on_device && scanner.is_none() {
         // Holds the warm-up's context (explicit CUDA reports errors below).
         device.ready(&mut memory).map_err(anyhow::Error::msg)?;
         match crate::cuda::GpuScanner::with_seed_mask(
@@ -1539,7 +1623,6 @@ pub fn run_warm(
     };
     #[cfg(not(feature = "cuda"))]
     let raw = scan_cpu(&mut index, &mut masking)?;
-    drop(seed_mask);
     // Seeds are generated per oriented query from the matches grouped by
     // word, already in extension order, a bounded number at a time.
     let matches = seed::Matches::new(index.keys.len(), &raw);
@@ -1620,7 +1703,15 @@ pub fn run_warm(
     let device_dp = device_dp
         && (scanner.is_some() || {
             let init = Instant::now();
-            match crate::cuda::GpuScanner::new(db, options.device, options.scan_tile) {
+            let make = || {
+                crate::cuda::GpuScanner::with_seed_mask(
+                    db,
+                    options.device,
+                    options.scan_tile,
+                    seed_mask.as_deref(),
+                )
+            };
+            match session.scanner.take().map_or_else(make, |(_, gpu)| Ok(gpu)) {
                 Ok(gpu) => {
                     scanner = Some(gpu);
                     dp_init_seconds = Some(init.elapsed().as_secs_f64());
@@ -1639,6 +1730,7 @@ pub fn run_warm(
         auto.gapped_dp =
             matches!(options.mode, Mode::Gapped).then_some(if device_dp { "cuda" } else { "cpu" });
     }
+    drop(seed_mask);
     let wave_dp = wave_dp(options, device_dp);
     // A device DP thread, if any, lives in this scope; dropping `waves`
     // closes its queue and ends it.
@@ -1848,6 +1940,10 @@ pub fn run_warm(
         finalize_seconds: start.elapsed().as_secs_f64(),
         auto,
     };
+    #[cfg(feature = "cuda")]
+    if let Some(gpu) = scanner {
+        session.scanner = Some((key, gpu));
+    }
     Ok(SearchResult { hits, stats })
 }
 
