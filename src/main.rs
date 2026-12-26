@@ -10,6 +10,7 @@ use gpublast::{
         self, Backend, GappedDp, Mode, Options, DEFAULT_GAPPED_TRIGGER, DEFAULT_GAPPED_X_DROP,
     },
     seed::Strand,
+    significance::{self, Filter, Preset},
 };
 use std::{
     io::{self, BufWriter, Write},
@@ -98,6 +99,18 @@ struct AnnotationArgs {
 struct SearchArgs {
     #[command(flatten)]
     annotations: AnnotationArgs,
+    /// Explicit nucleotide settings. These are GPUBLAST presets, not BLAST compatibility modes.
+    #[arg(long, value_enum, conflicts_with_all = ["word_size", "reward", "penalty", "gap_open", "gap_extend", "mask_lowercase", "dust", "mask_subject_lowercase", "max_word_occurrences", "x_drop"])]
+    preset: Option<Preset>,
+    /// Additional filtered TSV, unmasked ungapped blastn-short scoring only.
+    #[arg(long)]
+    significance_out: Option<PathBuf>,
+    /// Inclusive upper bound for the significance TSV only.
+    #[arg(long, requires = "significance_out")]
+    max_evalue: Option<f64>,
+    /// Inclusive lower bound for the significance TSV only.
+    #[arg(long, requires = "significance_out")]
+    min_bitscore: Option<f64>,
     #[arg(short, long)]
     db: PathBuf,
     #[arg(short, long)]
@@ -283,6 +296,9 @@ struct PrimerArgs {
     /// Every binding site of every primer.
     #[arg(long)]
     sites: Option<PathBuf>,
+    /// Candidate context JSONL for optional offline evidence annotation.
+    #[arg(long)]
+    site_context: Option<PathBuf>,
     #[arg(long)]
     stats: Option<PathBuf>,
 }
@@ -326,7 +342,7 @@ fn main() -> Result<()> {
             println!("GPUBLAST {}", env!("CARGO_PKG_VERSION"));
             println!("nucleotide-only: yes\ncpu: yes\nautomatic backend selection: --backend auto");
             println!("cuda feature compiled: {}", cfg!(feature = "cuda"));
-            println!("CUDA runtime/GPU probe: not performed\nextension backend: CPU (multithreaded)\nBLAST E-values: not implemented");
+            println!("CUDA runtime/GPU probe: not performed\nextension backend: CPU (multithreaded)\nE-value sidecar: restricted ungapped model (see docs/SIGNIFICANCE.md)");
             Ok(())
         }
     }
@@ -416,7 +432,7 @@ fn write_new<F: FnOnce(&mut dyn Write) -> Result<()>>(path: &Path, f: F) -> Resu
 }
 
 fn search_options(args: &SearchArgs) -> Options {
-    Options {
+    let mut options = Options {
         backend: args.backend,
         mode: args.mode,
         strand: args.strand,
@@ -454,18 +470,26 @@ fn search_options(args: &SearchArgs) -> Options {
         gapped_dp: args.gapped_dp,
         device: args.device,
         scan_tile: args.scan_tile,
+    };
+    if let Some(preset) = args.preset {
+        preset.apply(&mut options);
     }
+    options
 }
 
 fn run_search(args: SearchArgs) -> Result<()> {
     let options = search_options(&args);
     options.validate()?;
+    if args.significance_out.is_some() {
+        args.filter().validate(&options)?;
+    }
     rayon::ThreadPoolBuilder::new()
         .num_threads(args.threads)
         .build_global()?;
     validate_outputs([
         &args.out,
         &args.stats,
+        &args.significance_out,
         &args.annotations.annotation_out,
         &args.annotations.export_loci,
     ])?;
@@ -477,6 +501,15 @@ fn run_search(args: SearchArgs) -> Result<()> {
         .flatten();
     let warm = search::warm_up(&options, bases);
     search_and_write(&args, &options, &warm, start)
+}
+
+impl SearchArgs {
+    fn filter(&self) -> Filter {
+        Filter {
+            max_evalue: self.max_evalue,
+            min_bitscore: self.min_bitscore,
+        }
+    }
 }
 
 fn search_and_write(
@@ -492,6 +525,11 @@ fn search_and_write(
     let queries = fasta::read_all(&args.query)?;
     let load_seconds = start.elapsed().as_secs_f64();
     let result = search::run_warm(&database, &queries, options, warm)?;
+    if let Some(path) = &args.significance_out {
+        write_new(path, |out| {
+            significance::write(out, &result, &queries, &database, options, args.filter())
+        })?;
+    }
     if let Some(path) = &args.annotations.annotation_out {
         write_new(path, |out| annotations.write_hits(out, &label, &result))?;
     }
@@ -517,7 +555,7 @@ fn search_and_write(
     }
     let report = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"), "backend": format!("{:?}", args.backend),
-        "mode": format!("{:?}", args.mode), "word_size": args.word_size,
+        "mode": format!("{:?}", args.mode), "word_size": options.word_size,
         "gapped_x_drop": args.gapped_x_drop.0,
         "gapped_trigger": args.gapped_trigger, "keep_contained": args.keep_contained,
         "max_word_occurrences": args.max_word_occurrences,
@@ -590,17 +628,19 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
     if args.summary.is_none()
         && args.out.is_none()
         && args.sites.is_none()
+        && args.site_context.is_none()
         && args.locus_summary.is_none()
         && args.annotations.annotation_out.is_none()
     {
         bail!(
-            "give at least one of --summary, --out, --sites, --locus-summary and --annotation-out"
+            "give at least one of --summary, --out, --sites, --site-context, --locus-summary and --annotation-out"
         );
     }
     validate_outputs([
         &args.summary,
         &args.out,
         &args.sites,
+        &args.site_context,
         &args.stats,
         &args.locus_summary,
         &args.annotations.annotation_out,
@@ -628,6 +668,11 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
     let labels: Vec<_> = dbs.iter().map(|(name, _)| name.as_str()).collect();
     let mut annotations = Annotations::read(args.annotations.locus_map.as_deref(), &labels)?;
     let patterns = Patterns::new(&set.primers, site_rules)?;
+    let mut context_file = args
+        .site_context
+        .as_deref()
+        .map(|path| tempfile::NamedTempFile::new_in(output_parent(path)))
+        .transpose()?;
     let mut reports = Vec::new();
     for (label, path) in &dbs {
         let t = Instant::now();
@@ -642,12 +687,24 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
             &set,
             &patterns,
             &pcr_rules,
-            args.sites.is_some(),
+            args.sites.is_some() || context_file.is_some(),
             false,
         )?;
+        if let Some(file) = &mut context_file {
+            let mut writer = BufWriter::new(file.as_file_mut());
+            primer::write_site_context(&mut writer, &database, &set, &r, site_rules)?;
+            writer.flush()?;
+            if args.sites.is_none() {
+                r.sites.clear();
+                r.sites.shrink_to_fit();
+            }
+        }
         r.stats.load_seconds = load_seconds;
         eprintln!("{}", serde_json::to_string(&r.stats)?);
         reports.push(r);
+    }
+    if let (Some(file), Some(path)) = (context_file, &args.site_context) {
+        file.persist_noclobber(path).map_err(|e| e.error)?;
     }
     finish_primer(
         args,

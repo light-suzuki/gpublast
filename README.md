@@ -379,7 +379,10 @@ to match. These are the primerblast-oss "local-strict" defaults. Ambiguous DB
 bases count as mismatches. A longer primer's extra 5' bases are a tail: part
 of the product, not of the binding site. The search is exhaustive: every
 position is tested, so no binding site within the rules is missed.
-Indels in a binding site are not modelled, and no Tm or ΔG is computed.
+The scanner only models substitutions. For a separate, opt-in report on
+existing candidates, see [site evidence](docs/SITE_EVIDENCE.md). It includes
+Primer3 thermodynamic annotations and an optional local one-gap check.
+The report leaves the candidate set and product verdicts unchanged.
 
 **Products.** Every combination is considered: F on the plus strand with R on
 the minus strand (`FR`), the same locus in the other assembly orientation
@@ -452,9 +455,16 @@ The list follows query-ID sort order and is omitted when no hits were dropped.
 Output and statistics publication are individually no-clobber, not a two-file
 transaction; a failure writing statistics may occur after results were saved.
 
-**No E-values, bit scores, statistical significance, BLAST presets, or BLAST+
-compatibility/sensitivity/speedup claims are implemented.** Filtering uses raw
-scores and identity/coverage only.
+Default output uses raw scores, identity and coverage. Optional [search
+presets and a significance TSV](docs/SIGNIFICANCE.md) support a restricted
+ungapped model. Unsupported statistical settings fail explicitly.
+See [locus comparisons](docs/LOCUS.md) for mapped reference intervals.
+
+For independent reference databases or query batches, the optional
+[shard scheduler](docs/SHARD_SEARCH.md) assigns work to named CPU and
+CUDA workers and merges raw search results. The documented checks cover
+CPU workers and one GPU with a CPU worker. Scaling across physical GPUs
+remains unmeasured.
 
 ## Validation and benchmarking
 

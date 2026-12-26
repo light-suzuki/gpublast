@@ -1,9 +1,9 @@
-# GPUBLAST roadmap — source status, 2026-11-29 (0.6)
+# GPUBLAST roadmap — source status, 2026-12-26 (0.7 development)
 
-Checked items mean **implemented in the source**, not release-validated.
-Rust/CPU, CUDA host and real-GPU gates passed on WSL2 with an RTX 5060 Ti
-(sm_120). See the [TAIR10](BENCHMARK_TAIR10_20261129.md) and
-[pea](BENCHMARK_PEA_20261129.md) records.
+Checked items describe source-level work. Release validation remains separate.
+The [TAIR10](BENCHMARK_TAIR10_20261129.md) and [pea](BENCHMARK_PEA_20261129.md)
+records cover WSL2 with an RTX 5060 Ti (sm_120). See the current
+[device checks](DEVICE_CHECKS.md) for coverage and the sanitizer limitation.
 
 ## Implemented foundation
 
@@ -56,21 +56,24 @@ Rust/CPU, CUDA host and real-GPU gates passed on WSL2 with an RTX 5060 Ti
 - [x] CUDA host feature compiles without a GPU/NVRTC dependency at build time.
 - [x] NVRTC compile and real-device CPU/GPU result equivalence, including reuse
       (RTX 5060 Ti, driver 610.88, NVRTC 12.8.93; TAIR10 outputs identical).
-- [ ] GPU memory/race checking (e.g. Compute Sanitizer) and failure-path testing.
+- [x] Lifecycle, hybrid execution, failure recovery and VRAM budget checks.
+- [ ] Successful Compute Sanitizer runs on a compatible runner.
 - [x] Small plant genome with planted mutated queries and BLAST+ comparison
       (TAIR10, 119.7 Mb).
 - [x] Repeat-rich large plant genome: pea Cameor v2 (3.9 Gb) with planted
       queries and BLAST+ megablast comparison.
-- [ ] Review and merge via a GitHub PR; track completion in GitHub.
+- [x] Track source changes through pull requests with CPU and CUDA host checks.
 
 ## Algorithmic next steps, after gates pass
 
-- [ ] Primer mode: optional thermodynamic gate (binding Tm, 3' ΔG) and
-  indel-tolerant binding sites; dimer checks for multiplex pools; GFF3 gene
-  names on products; `--max-mismatches` per primer end.
+- [x] [Optional site and structure reports](SITE_EVIDENCE.md) and a bounded
+  single-gap check on existing candidates.
+- [x] [Mapped loci, reference comparisons and GFF3 annotations](LOCUS.md).
+- [ ] Discover new indel-spanning sites and configure mismatch limits per primer end.
 - [x] DUST-style query masking and persistent reference soft masking (DB v2).
 - [ ] Two-hit/window filtering with a measured sensitivity trade-off.
-- [ ] Fully inspectable sensitivity suite: divergence, indels, repeats, long queries.
+- [x] [Inspect alignment paths, divergence, indels and repeats](ALIGNMENT_EVALUATION.md).
+- [ ] Extend coverage of long queries.
 - [ ] Compare query dictionary scan versus reference-side index designs.
 - [x] Profile CPU extension: on TAIR10 gapped DP was >95% of run time (~5 ns/cell
       scalar); redundant re-alignment of the same locus was the main waste.
@@ -84,16 +87,20 @@ Rust/CPU, CUDA host and real-GPU gates passed on WSL2 with an RTX 5060 Ti
 - [ ] Load balancing inside one (query strand, subject) pair for single long
       queries against few contigs.
 - [ ] On-device extension / asynchronous pipelining where measurements justify it.
-- [ ] Calibrated bit scores/E-values for supported scoring systems.
-- [ ] Explicit BLASTN/MegaBLAST-style presets and NCBI BLAST+ comparisons.
-- [ ] Streaming query batches, warm resident CLI/session mode, mmap/streaming DB I/O.
+- [x] [Search presets and calibrated statistics for one ungapped model](SIGNIFICANCE.md).
+- [ ] Calibrate other scoring systems and gapped searches.
+- [x] [Resident CLI and Python sessions](SESSIONS.md) with repeated query batches.
+- [x] [Independent DB and query scheduling](SHARD_SEARCH.md) with deterministic merging.
+- [ ] Measure scaling and equality across multiple physical GPUs.
+- [ ] Memory-mapped or streaming database I/O.
 - [ ] NCBI import bridge, zstd and optional lossless ambiguity storage.
 
 ## Hardware/performance gate
 
 Measured on one machine only (24 logical CPUs, RTX 5060 Ti): see the TAIR10
-and pea records. They are cold-process measurements on two genomes, not a
-validated GPU-generation claim. With device DP (0.6), CUDA gapped search on
+and pea records. The original records measure cold processes. [Warm timings](SESSIONS.md)
+cover the same two references. Neither establishes performance across a GPU
+generation. With device DP (0.6), CUDA gapped search on
 pea takes 23.3 s against 44.4 s on 24 CPU threads; its seed stage is now
 3.4 s against 4.0 s on the CPU. On TAIR10, device initialization (~0.45 s) and
 per-wave costs make the CPU faster except at w11

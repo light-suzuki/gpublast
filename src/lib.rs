@@ -10,3 +10,4 @@ pub mod memory;
 pub mod primer;
 pub mod search;
 pub mod seed;
+pub mod significance;
