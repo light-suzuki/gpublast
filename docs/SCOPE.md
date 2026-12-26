@@ -19,7 +19,7 @@ Not supported/project scope:
 
 ## BLAST terminology
 
-Names such as BLASTN and MegaBLAST may be used in documentation to describe target behavior or future presets. Until statistical, alignment, masking and regression tests demonstrate parity, GPUBLAST must describe results as **BLAST-like**, not BLAST-compatible.
+The [nucleotide presets](SIGNIFICANCE.md) use familiar task names. Statistical output is opt-in and restricted to one ungapped model. Treat the results as BLAST-like. General BLAST compatibility remains unverified.
 
 ## Backend policy
 
@@ -29,10 +29,13 @@ Names such as BLASTN and MegaBLAST may be used in documentation to describe targ
 - `--backend auto` (0.7) is an explicit request for the measured break-even
   rules: device scan from 1 Gb of database, device gapped DP from 100,000
   predicted extensions, device primer scan when the CPU scan is predicted to
-  exceed 0.8 s. It never changes the output, and falls back to the CPU when
-  no device is usable. The thresholds come from one machine
-  (BENCHMARK_AUTO_20261130.md).
-- there is no VRAM strategy switch.
+  exceed 0.8 s. Thresholds come from [one workstation](BENCHMARK_AUTO_20261130.md).
+  Compare [cold and warm runs](SESSIONS.md) before overriding
+  `--auto-scan-bases` or the search option `--auto-dp-extensions`.
+- `--vram-mib` sets an admission budget for estimated allocations.
+  Auto can fall back to CPU when a device is unavailable or the budget is
+  insufficient. Explicit CUDA reports an error in those cases.
+  See [device checks](DEVICE_CHECKS.md) for the limits of the estimate.
 
 ## Hardware policy
 
