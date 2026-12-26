@@ -35,7 +35,7 @@ fn packed_layout_roundtrip_and_checksum() {
     db::export_fasta(&tmp.path().join("db"), &out, 3).unwrap();
     assert_eq!(
         std::fs::read_to_string(&out).unwrap(),
-        ">a description\nACG\nTN\n>b\nNNA\nCGT\n"
+        ">a description\nacg\ntN\n>b\nNNA\nCGT\n"
     );
     assert!(db::export_fasta(&tmp.path().join("db"), &out, 80).is_err());
     let path = tmp.path().join("db/sequences.2bit");
@@ -48,6 +48,7 @@ fn packed_layout_roundtrip_and_checksum() {
 #[test]
 fn legacy_manifest_and_corrupt_boundaries() {
     let (tmp, mut db) = database(">a\nACGT\n>b\nTGCA\n");
+    db.manifest.version = 1;
     db.manifest.checksums = None;
     let manifest = tmp.path().join("db/manifest.json");
     std::fs::write(&manifest, serde_json::to_vec(&db.manifest).unwrap()).unwrap();
@@ -60,6 +61,150 @@ fn legacy_manifest_and_corrupt_boundaries() {
     db.manifest.sequences[1].length = 4;
     db.manifest.sequence_count = 99;
     assert!(db::validate_manifest(&db.manifest).is_err());
+}
+
+#[test]
+fn soft_mask_integrity_and_v1_fallback() {
+    let (tmp, mut db) = database(">a\nAcgTn\n>b\ntTtTa\n");
+    let root = tmp.path().join("db");
+    assert_eq!(db.manifest.version, 2);
+    assert_eq!(db.lowercase.as_deref(), Some(&[0x6d, 0x40][..]));
+    let output = tmp.path().join("export.fa");
+    db::export_fasta(&root, &output, 80).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(output).unwrap(),
+        ">a\nAcgTn\n>b\ntTtTa\n"
+    );
+    let bits = root.join("lowercase.bitset");
+    std::fs::write(&bits, [0, 0]).unwrap();
+    assert!(db::load(&root).is_err());
+    std::fs::write(&bits, [0]).unwrap();
+    assert!(db::load(&root).is_err());
+    std::fs::remove_file(bits).unwrap();
+    assert!(db::load(&root).is_err());
+    db.manifest.version = 1;
+    db.manifest.checksums.as_mut().unwrap().lowercase_blake3 = None;
+    std::fs::write(
+        root.join("manifest.json"),
+        serde_json::to_vec(&db.manifest).unwrap(),
+    )
+    .unwrap();
+    let legacy = db::load(&root).unwrap();
+    assert!(legacy.lowercase.is_none());
+    let q = queries(">q\nACGT\n");
+    let mut opts = Options {
+        word_size: 4,
+        ..Options::default()
+    };
+    assert_eq!(search::run(&legacy, &q, &opts).unwrap().stats.seed_count, 2);
+    opts.mask_subject_lowercase = true;
+    assert!(search::run(&legacy, &q, &opts).is_err());
+}
+
+#[test]
+fn lowercase_subject_masks_seeds_before_frequency_count_but_not_extension() {
+    let (_tmp, db) = database(">a\nACG\n>b\nTACGTaaaa\n>c\nacgt\n");
+    let q = queries(">q\nACGTAAAA\n");
+    let mut opts = Options {
+        word_size: 4,
+        min_score: 0,
+        strand: Strand::Plus,
+        max_word_occurrences: Some(1),
+        mask_subject_lowercase: true,
+        ..Options::default()
+    };
+    let result = search::run(&db, &q, &opts).unwrap();
+    assert_eq!(result.stats.seed_count, 1);
+    assert_eq!(result.stats.subject_masked_bases, Some(8));
+    assert_eq!(result.stats.masked_words, Some(0));
+    assert_eq!(result.hits[0].cigar, "8=");
+    opts.mask_subject_lowercase = false;
+    assert_eq!(
+        search::run(&db, &q, &opts).unwrap().stats.masked_words,
+        Some(1)
+    );
+}
+
+#[test]
+fn dust_slides_and_extension_retains_masked_bases() {
+    let seq = format!("{}{}", "A".repeat(70), "AGTCGGTCACTCTCTAGCGA".repeat(4));
+    let (_tmp, db) = database(&format!(">r\n{seq}\n"));
+    let q = queries(&format!(">q\n{seq}\n"));
+    let opts = Options {
+        word_size: 8,
+        strand: Strand::Plus,
+        dust: true,
+        ..Options::default()
+    };
+    let result = search::run(&db, &q, &opts).unwrap();
+    assert!((70..seq.len() - 8).contains(&result.stats.query_dust_bases.unwrap()));
+    assert_eq!(result.hits[0].cigar, "150=");
+}
+
+#[test]
+fn dust_respects_ambiguities_and_strand_coordinates() {
+    let (_tmp, db) = database(">a\nAAAAAAAA\n>b\nTTCGAC\n>c\nGTCGAA\n");
+    let q = queries(">q\nAAAAAAAAnttcGAC\n");
+    let mut opts = Options {
+        word_size: 6,
+        dust: true,
+        min_score: 0,
+        ..Options::default()
+    };
+    let result = search::run(&db, &q, &opts).unwrap();
+    assert_eq!(result.stats.query_dust_bases, Some(8));
+    assert_eq!(result.stats.seed_count, 2);
+    for h in result.hits {
+        assert_eq!((h.qstart, h.qend), (10, 15));
+    }
+    opts.mask_lowercase = true;
+    let lower = search::run(&db, &q, &opts).unwrap();
+    assert_eq!(lower.stats.query_lowercase_bases, Some(4));
+    assert_eq!(lower.stats.seed_count, 0);
+}
+
+fn soft_mask_agreement(backend: search::Backend) {
+    let (_tmp, db) = database(">a\nCTT\n>b\nTTAAAAAAAAccggTTACGAGTGCCACTGTA\n>c\nacgtacGT\n");
+    let q = queries(">q\nAAAAAAAANCCGGTTACGAGTGCCACTGTA\n>r\ntacagtggcactcgtaaccgg\n");
+    for mode in [Mode::Seeds, Mode::Ungapped, Mode::Gapped] {
+        for masked in [false, true] {
+            let mut opts = Options {
+                mode,
+                word_size: 5,
+                scan_tile: 4,
+                min_score: 0,
+                gapped_trigger: 0,
+                mask_subject_lowercase: masked,
+                dust: masked,
+                max_word_occurrences: Some(2),
+                auto_device_scan_bases: 0,
+                auto_device_dp_extensions: 0,
+                ..Options::default()
+            };
+            let cpu = search::run(&db, &q, &opts).unwrap();
+            assert!(cpu.hits.iter().any(|h| h.strand == '-'));
+            if masked && !matches!(mode, Mode::Seeds) {
+                assert!(cpu.hits.iter().any(|h| h.cigar == "21="));
+            }
+            opts.backend = backend;
+            let other = search::run(&db, &q, &opts).unwrap();
+            assert_eq!(cpu.stats.seed_count, other.stats.seed_count);
+            assert_eq!(cpu.stats.masked_words, other.stats.masked_words);
+            assert_eq!(cpu.hits, other.hits);
+        }
+    }
+}
+
+#[test]
+fn soft_mask_auto_agreement() {
+    soft_mask_agreement(search::Backend::Auto);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an NVIDIA GPU, driver, and NVRTC"]
+fn soft_mask_cuda_agreement() {
+    soft_mask_agreement(search::Backend::Cuda);
 }
 
 #[test]

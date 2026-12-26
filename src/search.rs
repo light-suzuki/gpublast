@@ -69,6 +69,8 @@ pub struct Options {
     pub strand: Strand,
     pub word_size: usize,
     pub mask_lowercase: bool,
+    pub dust: bool,
+    pub mask_subject_lowercase: bool,
     pub max_seeds: usize,
     /// Hard limit per extension batch. A strand cannot be split without
     /// changing containment semantics.
@@ -110,6 +112,8 @@ impl Default for Options {
             strand: Strand::Both,
             word_size: 11,
             mask_lowercase: false,
+            dust: false,
+            mask_subject_lowercase: false,
             max_seeds: 1_000_000,
             seed_batch: SEED_BATCH,
             fair_hits: false,
@@ -217,6 +221,9 @@ pub struct QueryTruncation {
 #[derive(Debug, Serialize)]
 pub struct Stats {
     pub query_count: usize,
+    pub query_lowercase_bases: Option<usize>,
+    pub query_dust_bases: Option<usize>,
+    pub subject_masked_bases: Option<u64>,
     pub unique_words: usize,
     /// With `--max-word-occurrences`: distinct words, and query-word
     /// occurrences, that were not used as seeds because they are too frequent.
@@ -1402,12 +1409,43 @@ pub fn run_warm(
         bail!("query or subject count/length exceeds the 32-bit hit representation");
     }
     let start = Instant::now();
-    let mut index = QueryIndex::new(
+    let dust: Option<Vec<_>> = options.dust.then(|| {
+        queries
+            .par_iter()
+            .map(|q| seed::dust_mask(&q.sequence))
+            .collect()
+    });
+    let query_dust_bases = dust
+        .as_ref()
+        .map(|m| m.iter().flatten().filter(|&&b| b).count());
+    let query_lowercase_bases = options.mask_lowercase.then(|| {
+        queries
+            .iter()
+            .flat_map(|q| &q.sequence)
+            .filter(|b| b.is_ascii_lowercase())
+            .count()
+    });
+    let mut index = QueryIndex::with_masks(
         queries,
         options.word_size,
         options.strand,
         options.mask_lowercase,
+        dust.as_deref(),
     )?;
+    drop(dust);
+    let (seed_mask, subject_masked_bases) = if options.mask_subject_lowercase {
+        let Some(bits) = &db.lowercase else {
+            bail!("subject lowercase masking requires a v2 DB rebuilt from the original FASTA");
+        };
+        if bits.len() != db.ambiguity.len() {
+            bail!("invalid subject mask length");
+        }
+        let n = bits.iter().map(|b| u64::from(b.count_ones())).sum();
+        let union: Vec<u8> = bits.iter().zip(&db.ambiguity).map(|(a, b)| a | b).collect();
+        (Some(union), Some(n))
+    } else {
+        (None, None)
+    };
     let unique_words = index.keys.len();
     let index_seconds = start.elapsed().as_secs_f64();
     let start = Instant::now();
@@ -1428,6 +1466,9 @@ pub fn run_warm(
         matches!(options.mode, Mode::Gapped) && options.gapped_dp == GappedDp::Auto,
         options.vram_bytes,
     );
+    if options.mask_subject_lowercase {
+        memory.database_bytes += db.ambiguity.len() as u64;
+    }
     let usable = |device: &mut Device,
                   auto: &mut Option<AutoChoice>,
                   plan: &mut crate::memory::MemoryPlan| match device.ready(plan) {
@@ -1453,7 +1494,12 @@ pub fn run_warm(
     if scan_on_device {
         // Holds the warm-up's context (explicit CUDA reports errors below).
         device.ready(&mut memory).map_err(anyhow::Error::msg)?;
-        match crate::cuda::GpuScanner::new(db, options.device, options.scan_tile) {
+        match crate::cuda::GpuScanner::with_seed_mask(
+            db,
+            options.device,
+            options.scan_tile,
+            seed_mask.as_deref(),
+        ) {
             Ok(gpu) => scanner = Some(gpu),
             Err(e) => match auto.as_mut() {
                 Some(auto) => auto.device_error = Some(format!("{e:#}")),
@@ -1470,11 +1516,12 @@ pub fn run_warm(
     };
     let mut masking = seed::Masking::default();
     let scan_cpu = |index: &mut QueryIndex, masking: &mut seed::Masking| {
+        let bits = seed_mask.as_deref().unwrap_or(&db.ambiguity);
         if let Some(max) = options.max_word_occurrences {
-            let counts = seed::count_cpu(db, index);
+            let counts = seed::count_cpu_masked(db, index, seed::SCAN_CHUNK, bits);
             *masking = seed::mask_frequent(index, &counts, max);
         }
-        seed::scan_cpu_matches(db, index, options.max_seeds)
+        seed::scan_cpu_masked(db, index, options.max_seeds, bits)
     };
     #[cfg(feature = "cuda")]
     let raw = match scanner.as_mut() {
@@ -1492,6 +1539,7 @@ pub fn run_warm(
     };
     #[cfg(not(feature = "cuda"))]
     let raw = scan_cpu(&mut index, &mut masking)?;
+    drop(seed_mask);
     // Seeds are generated per oriented query from the matches grouped by
     // word, already in extension order, a bounded number at a time.
     let matches = seed::Matches::new(index.keys.len(), &raw);
@@ -1769,6 +1817,9 @@ pub fn run_warm(
         .collect();
     let stats = Stats {
         query_count: queries.len(),
+        query_lowercase_bases,
+        query_dust_bases,
+        subject_masked_bases,
         unique_words,
         masked_words: options.max_word_occurrences.map(|_| masking.words),
         masked_word_occurrences: options.max_word_occurrences.map(|_| masking.occurrences),

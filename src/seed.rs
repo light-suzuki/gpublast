@@ -210,6 +210,45 @@ pub fn seed_limit_error(limit: usize) -> anyhow::Error {
     )
 }
 
+/// DUST-style score on every 64-base window of each unambiguous run (or
+/// the whole run when shorter). Count equal triplet pairs incrementally.
+pub(crate) fn dust_mask(raw: &[u8]) -> Vec<bool> {
+    let mut mask = vec![false; raw.len()];
+    let mut offset = 0;
+    for run in raw.split(|&b| encode_base(b).is_none()) {
+        let width = run.len().min(64);
+        if width >= 8 {
+            let triplet = |i: usize| {
+                run[i..i + 3]
+                    .iter()
+                    .fold(0usize, |key, &b| key * 4 + encode_base(b).unwrap() as usize)
+            };
+            let mut counts = [0usize; 64];
+            let mut pairs = 0;
+            let words = width - 2;
+            let mut marked = 0;
+            for i in 0..run.len() - 2 {
+                if i >= words {
+                    let old = triplet(i - words);
+                    counts[old] -= 1;
+                    pairs -= counts[old];
+                }
+                let key = triplet(i);
+                pairs += counts[key];
+                counts[key] += 1;
+                if i + 1 >= words && 10 * pairs > 20 * words {
+                    let end = i + 3;
+                    let start = (end - width).max(marked);
+                    mask[offset + start..offset + end].fill(true);
+                    marked = end;
+                }
+            }
+        }
+        offset += run.len() + 1;
+    }
+    mask
+}
+
 fn orient(query: usize, record: &FastaRecord, reverse: bool) -> (OrientedQuery, Vec<bool>) {
     let mut raw = record.sequence.clone();
     if reverse {
@@ -241,6 +280,16 @@ impl QueryIndex {
         strand: Strand,
         mask_lowercase: bool,
     ) -> Result<Self> {
+        Self::with_masks(queries, k, strand, mask_lowercase, None)
+    }
+
+    pub(crate) fn with_masks(
+        queries: &[FastaRecord],
+        k: usize,
+        strand: Strand,
+        mask_lowercase: bool,
+        dust: Option<&[Vec<bool>]>,
+    ) -> Result<Self> {
         if !(1..=32).contains(&k) {
             bail!("word size must be between 1 and 32");
         }
@@ -263,7 +312,14 @@ impl QueryIndex {
                     let mut key = 0u64;
                     let mut valid = 0usize;
                     for (i, &code) in oriented.bases.iter().enumerate() {
-                        if code > 3 || (mask_lowercase && lowercase[i]) {
+                        let masked = dust.is_some_and(|m| {
+                            m[query][if reverse {
+                                record.sequence.len() - 1 - i
+                            } else {
+                                i
+                            }]
+                        });
+                        if code > 3 || masked || (mask_lowercase && lowercase[i]) {
                             key = 0;
                             valid = 0;
                             continue;
@@ -633,6 +689,15 @@ impl QueryWords {
 /// `scan_cpu` as word matches, in unspecified order. Fails when the seeds
 /// they expand to would exceed `limit` (every match yields at least one).
 pub fn scan_cpu_matches(db: &Database, index: &QueryIndex, limit: usize) -> Result<Vec<RawMatch>> {
+    scan_cpu_masked(db, index, limit, &db.ambiguity)
+}
+
+pub(crate) fn scan_cpu_masked(
+    db: &Database,
+    index: &QueryIndex,
+    limit: usize,
+    bits: &[u8],
+) -> Result<Vec<RawMatch>> {
     if index.keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -666,7 +731,7 @@ pub fn scan_cpu_matches(db: &Database, index: &QueryIndex, limit: usize) -> Resu
             let mut key = 0u64;
             let mut valid = 0usize;
             for local in start..end + k - 1 {
-                let Some(code) = crate::db::decode_base(db, meta.offset + local) else {
+                let Some(code) = crate::db::decode_with_mask(db, meta.offset + local, bits) else {
                     key = 0;
                     valid = 0;
                     continue;
@@ -699,7 +764,7 @@ pub fn scan_cpu_matches(db: &Database, index: &QueryIndex, limit: usize) -> Resu
 }
 
 /// Subject positions per CPU scan task.
-const SCAN_CHUNK: u64 = 1 << 20;
+pub(crate) const SCAN_CHUNK: u64 = 1 << 20;
 
 /// Rolling scan over [start, end) word start positions of one subject.
 fn scan_range(
@@ -759,6 +824,15 @@ pub fn count_cpu(db: &Database, index: &QueryIndex) -> Vec<u64> {
 }
 
 pub fn count_cpu_chunked(db: &Database, index: &QueryIndex, chunk: u64) -> Vec<u64> {
+    count_cpu_masked(db, index, chunk, &db.ambiguity)
+}
+
+pub(crate) fn count_cpu_masked(
+    db: &Database,
+    index: &QueryIndex,
+    chunk: u64,
+    bits: &[u8],
+) -> Vec<u64> {
     use std::sync::atomic::{AtomicU64, Ordering};
     let counts: Vec<AtomicU64> = (0..index.keys.len()).map(|_| AtomicU64::new(0)).collect();
     if index.keys.is_empty() {
@@ -773,7 +847,7 @@ pub fn count_cpu_chunked(db: &Database, index: &QueryIndex, chunk: u64) -> Vec<u
             let mut key = 0u64;
             let mut valid = 0usize;
             for local in start..end + k - 1 {
-                let Some(code) = crate::db::decode_base(db, meta.offset + local) else {
+                let Some(code) = crate::db::decode_with_mask(db, meta.offset + local, bits) else {
                     key = 0;
                     valid = 0;
                     continue;

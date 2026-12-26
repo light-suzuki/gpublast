@@ -70,6 +70,7 @@ pub struct GpuScanner {
     kernel: CudaFunction,
     packed: CudaSlice<u8>,
     ambiguity: CudaSlice<u8>,
+    seed_mask: Option<CudaSlice<u8>>,
     subjects: Vec<SequenceMeta>,
     out_positions: CudaSlice<u64>,
     out_ids: CudaSlice<u64>,
@@ -79,6 +80,15 @@ pub struct GpuScanner {
 
 impl GpuScanner {
     pub fn new(db: &Database, device: usize, tile: usize) -> Result<Self> {
+        Self::with_seed_mask(db, device, tile, None)
+    }
+
+    pub(crate) fn with_seed_mask(
+        db: &Database,
+        device: usize,
+        tile: usize,
+        mask: Option<&[u8]>,
+    ) -> Result<Self> {
         check_runtime()?;
         if !(1..=16_777_216).contains(&tile) {
             bail!("invalid CUDA scan tile size");
@@ -88,6 +98,7 @@ impl GpuScanner {
         crate::db::validate_manifest(&db.manifest)?;
         if db.packed.len() as u64 != db.manifest.total_bases.div_ceil(4)
             || db.ambiguity.len() as u64 != db.manifest.total_bases.div_ceil(8)
+            || mask.is_some_and(|bits| bits.len() != db.ambiguity.len())
         {
             bail!("invalid packed database buffer lengths");
         }
@@ -104,6 +115,7 @@ impl GpuScanner {
             .clone_htod(&db.packed)
             .context("database does not fit device memory or transfer failed")?;
         let ambiguity = stream.clone_htod(&db.ambiguity)?;
+        let seed_mask = mask.map(|bits| stream.clone_htod(bits)).transpose()?;
         let out_positions = stream.alloc_zeros::<u64>(tile)?;
         let out_ids = stream.alloc_zeros::<u64>(tile)?;
         let count = stream.alloc_zeros::<u32>(1)?;
@@ -114,6 +126,7 @@ impl GpuScanner {
             kernel,
             packed,
             ambiguity,
+            seed_mask,
             subjects: db.manifest.sequences.clone(),
             out_positions,
             out_ids,
@@ -205,7 +218,7 @@ impl GpuScanner {
                 self.stream.memset_zeros(&mut self.count)?;
                 let mut launch = self.stream.launch_builder(&self.kernel);
                 launch.arg(&self.packed);
-                launch.arg(&self.ambiguity);
+                launch.arg(self.seed_mask.as_ref().unwrap_or(&self.ambiguity));
                 launch.arg(&meta.offset);
                 launch.arg(&meta.length);
                 launch.arg(&keys);
