@@ -86,7 +86,11 @@ fn request(args: &Args, session: &mut search::Session<'_>, line: &[u8]) -> Resul
     argv.extend(req.args);
     let result = match Cli::try_parse_from(argv)?.command {
         Command::Search(s) => {
-            if s.out.is_some() || s.stats.is_some() || s.annotations.locus_map.is_some() {
+            if s.significance_out.is_some()
+                || s.out.is_some()
+                || s.stats.is_some()
+                || s.annotations.locus_map.is_some()
+            {
                 bail!("session requests return data directly, file outputs and annotations are unsupported");
             }
             let queries = fasta::read_all(&s.query)?;

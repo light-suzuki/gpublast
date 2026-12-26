@@ -452,9 +452,10 @@ The list follows query-ID sort order and is omitted when no hits were dropped.
 Output and statistics publication are individually no-clobber, not a two-file
 transaction; a failure writing statistics may occur after results were saved.
 
-**No E-values, bit scores, statistical significance, BLAST presets, or BLAST+
-compatibility/sensitivity/speedup claims are implemented.** Filtering uses raw
-scores and identity/coverage only.
+Default output uses raw scores, identity and coverage. Optional [search
+presets and a significance TSV](docs/SIGNIFICANCE.md) support a restricted
+ungapped model. Unsupported statistical settings fail explicitly.
+See [locus comparisons](docs/LOCUS.md) for mapped reference intervals.
 
 ## Validation and benchmarking
 
