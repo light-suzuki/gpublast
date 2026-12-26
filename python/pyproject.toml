@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpublast-session"
+version = "0.1.0a1"
+requires-python = ">=3.10"
+description = "Typed client for the gpublast JSON Lines session command"
+readme = "README.md"
+
+[tool.setuptools.package-data]
+gpublast_session = ["py.typed"]
