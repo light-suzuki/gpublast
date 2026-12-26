@@ -100,6 +100,19 @@ struct SearchArgs {
     /// Global pre-extension limit. Exceeding it is an error, never silent truncation.
     #[arg(long, default_value_t = 1_000_000)]
     max_seeds: usize,
+    /// Hard limit on seeds per extension batch. Oversized strands fail before expansion.
+    #[arg(long, default_value_t = search::SEED_BATCH)]
+    seed_batch: usize,
+    /// Share the global cap in rounds, best remaining hit per query in lexical order.
+    #[arg(long)]
+    fair_hits: bool,
+    /// Reject GPU stages above this estimated buffer budget (MiB); auto stays on CPU.
+    #[arg(long)]
+    vram_mib: Option<u32>,
+    #[arg(long,default_value_t=search::AUTO_DEVICE_SCAN_BASES)]
+    auto_scan_bases: u64,
+    #[arg(long,default_value_t=search::AUTO_DEVICE_DP_EXTENSIONS)]
+    auto_dp_extensions: u64,
     /// Global post-filter output cap. Statistics list affected input
     /// record numbers, including queries with no rows left after truncation.
     #[arg(long, default_value_t = 10_000)]
@@ -211,6 +224,12 @@ struct PrimerArgs {
     /// its products are not enumerated.
     #[arg(long, default_value_t = 100_000)]
     max_sites_per_primer: usize,
+    /// Optional estimated GPU allocation budget in MiB.
+    #[arg(long)]
+    vram_mib: Option<u32>,
+    /// Use this DB size threshold in place of the built-in primer timing model.
+    #[arg(long)]
+    auto_scan_bases: Option<u64>,
     /// Enzyme applied to every pair: a built-in name (see `gpublast enzymes`)
     /// or NAME=SITE with ^ at the top-strand cut. Repeatable.
     #[arg(long)]
@@ -368,6 +387,11 @@ fn run_search(args: SearchArgs) -> Result<()> {
         word_size: args.word_size,
         mask_lowercase: args.mask_lowercase,
         max_seeds: args.max_seeds,
+        seed_batch: args.seed_batch,
+        fair_hits: args.fair_hits,
+        vram_bytes: args.vram_mib.map(|n| u64::from(n) << 20),
+        auto_device_scan_bases: args.auto_scan_bases,
+        auto_device_dp_extensions: args.auto_dp_extensions,
         max_hits: args.max_hits,
         max_hits_per_query: (args.max_hits_per_query > 0).then_some(args.max_hits_per_query),
         min_score: args.min_score,
@@ -392,7 +416,6 @@ fn run_search(args: SearchArgs) -> Result<()> {
         gapped_dp: args.gapped_dp,
         device: args.device,
         scan_tile: args.scan_tile,
-        ..Options::default()
     };
     options.validate()?;
     rayon::ThreadPoolBuilder::new()
@@ -406,24 +429,7 @@ fn run_search(args: SearchArgs) -> Result<()> {
         .then(|| db::load_manifest(&args.db).ok().map(|m| m.total_bases))
         .flatten();
     let warm = search::warm_up(&options, bases);
-    let outcome = search_and_write(&args, &options, &warm, start);
-    #[cfg(all(unix, feature = "cuda"))]
-    if warm.running() {
-        // `auto` did not need the device, whose initialization is still
-        // inside the CUDA driver: a normal exit could crash in the driver's
-        // exit handlers. Every output is complete; end the process at once.
-        let code = match &outcome {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("Error: {e:?}");
-                1
-            }
-        };
-        let _ = io::stdout().flush();
-        // SAFETY: only ends the process; nothing runs afterwards.
-        unsafe { libc::_exit(code) }
-    }
-    outcome
+    search_and_write(&args, &options, &warm, start)
 }
 
 fn search_and_write(
@@ -551,12 +557,28 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
         let device = match args.backend {
             Backend::Cpu => false,
             Backend::Cuda => true,
-            Backend::Auto => primer::auto_device(database.manifest.total_bases, set.primers.len()),
+            Backend::Auto => args.auto_scan_bases.map_or_else(
+                || primer::auto_device(database.manifest.total_bases, set.primers.len()),
+                |n| database.manifest.total_bases >= n,
+            ),
         };
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+        let mut memory = gpublast::memory::MemoryPlan::primer(
+            &database,
+            args.scan_tile,
+            &patterns,
+            args.vram_mib.map(|n| u64::from(n) << 20),
+        );
         let mut device_error = None;
         #[cfg(feature = "cuda")]
         let on_device = if device {
-            match gpublast::cuda::primer_sites(&database, &patterns, args.device, args.scan_tile) {
+            match gpublast::cuda::primer_sites_with_plan(
+                &database,
+                &patterns,
+                args.device,
+                args.scan_tile,
+                &mut memory,
+            ) {
                 Ok(found) => Some(found),
                 Err(e) if args.backend == Backend::Auto => {
                     device_error = Some(format!("{e:#}"));
@@ -589,6 +611,7 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
             args.sites.is_some(),
         );
         r.stats.load_seconds = load_seconds;
+        r.stats.memory = memory;
         r.stats.scan_seconds = scan_seconds;
         r.stats.device_init_seconds = init;
         r.stats.scan_backend = scan_backend;

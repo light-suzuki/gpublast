@@ -569,6 +569,80 @@ fn containment_drops_redundant_alignments_but_keeps_the_best() {
 }
 
 #[test]
+fn constrained_memory_falls_back_only_for_auto() {
+    let (_d, db) = database(">s\nACGTACGTACGTACGTACGT\n");
+    let q = queries(">a\nACGTACGTACGT\n");
+    let mut o = Options {
+        vram_bytes: Some(1),
+        auto_device_scan_bases: 0,
+        ..Default::default()
+    };
+    let cpu = search::run(&db, &q, &o).unwrap();
+    o.backend = search::Backend::Auto;
+    let r = search::run(&db, &q, &o).unwrap();
+    assert_eq!(cpu.hits, r.hits);
+    assert!(r
+        .stats
+        .auto
+        .unwrap()
+        .device_error
+        .unwrap()
+        .contains("VRAM budget"));
+    assert!(r.stats.memory.required() > 1);
+    o.backend = search::Backend::Cuda;
+    assert!(search::run(&db, &q, &o).is_err());
+}
+
+#[test]
+fn fair_caps_and_strict_batches_preserve_query_order() {
+    let (_tmp, db) = database(">s\nACGTACGTACGTACGTACGTACGT\n");
+    let q = queries(">z\nACGTACGT\n>a\nACGTACGT\n>m\nACGTACGT\n");
+    let mut o = Options {
+        word_size: 4,
+        min_score: 0,
+        mode: Mode::Seeds,
+        ..Default::default()
+    };
+    let all = search::run(&db, &q, &o).unwrap();
+    let one = all.stats.seed_count / 6;
+    o.seed_batch = one;
+    assert_eq!(search::run(&db, &q, &o).unwrap().hits, all.hits);
+    o.seed_batch = one - 1;
+    assert!(search::run(&db, &q, &o)
+        .unwrap_err()
+        .to_string()
+        .contains("--seed-batch"));
+    o.seed_batch = one;
+    o.fair_hits = true;
+    o.max_hits = 4;
+    o.max_hits_per_query = Some(2);
+    let r = search::run(&db, &q, &o).unwrap();
+    assert_eq!(
+        r.hits
+            .iter()
+            .map(|h| h.query_id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "a", "m", "z"]
+    );
+    assert_eq!(r.stats.largest_seed_batch, one);
+    assert_eq!(r.stats.truncated_queries.len(), 3);
+    assert_eq!(
+        r.stats
+            .truncated_queries
+            .iter()
+            .map(|t| t.emitted_hits)
+            .sum::<usize>(),
+        4
+    );
+    assert_eq!(
+        search::allocate_hits(&[1, 10, 10], &o),
+        [(1, 1), (2, 2), (2, 1)]
+    );
+    o.backend = search::Backend::Auto;
+    assert_eq!(search::run(&db, &q, &o).unwrap().hits, r.hits);
+}
+
+#[test]
 fn per_query_cap_keeps_each_querys_best_hits() {
     let (genome, query_text) = repetitive_fixture();
     let (_tmp, db) = database(&genome);

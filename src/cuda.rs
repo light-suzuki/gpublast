@@ -12,7 +12,19 @@ use cudarc::{
     nvrtc::{compile_ptx, Ptx},
 };
 use rayon::slice::ParallelSliceMut;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+fn check_runtime() -> Result<()> {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    // SAFETY: probe the same driver and compiler libraries that cudarc
+    // would dynamically load. No pointers outlive the probe.
+    if !*AVAILABLE.get_or_init(|| unsafe {
+        cudarc::driver::sys::is_culib_present() && cudarc::nvrtc::sys::is_culib_present()
+    }) {
+        bail!("CUDA driver or NVRTC library unavailable");
+    }
+    Ok(())
+}
 
 /// `source` compiled by NVRTC, once per process: `warm_up` compiles ahead.
 fn compiled(source: &str) -> Result<Ptx> {
@@ -38,12 +50,13 @@ fn dp_source(max_width: usize) -> String {
 /// The returned context keeps the primary context alive: hold it until the
 /// search has created its own. Errors are left to the search to report.
 pub fn warm_up(device: usize, dp_max_width: Option<usize>) -> Option<Arc<CudaContext>> {
-    let context = CudaContext::new(device).ok();
+    check_runtime().ok()?;
+    let context = CudaContext::new(device).ok()?;
     let _ = compiled(KERNEL);
     if let Some(width) = dp_max_width.filter(|w| (1..=DP_MAX_WIDTH).contains(w)) {
         let _ = compiled(&dp_source(width));
     }
-    context
+    Some(context)
 }
 
 const KERNEL: &str = include_str!("../cuda/exact_seed.cu");
@@ -66,6 +79,7 @@ pub struct GpuScanner {
 
 impl GpuScanner {
     pub fn new(db: &Database, device: usize, tile: usize) -> Result<Self> {
+        check_runtime()?;
         if !(1..=16_777_216).contains(&tile) {
             bail!("invalid CUDA scan tile size");
         }
@@ -530,7 +544,20 @@ pub fn primer_sites(
     device: usize,
     tile: usize,
 ) -> Result<(Vec<crate::primer::RawSite>, f64)> {
+    let mut plan = crate::memory::MemoryPlan::primer(db, tile, patterns, None);
+    primer_sites_with_plan(db, patterns, device, tile, &mut plan)
+}
+
+pub fn primer_sites_with_plan(
+    db: &Database,
+    patterns: &crate::primer::Patterns,
+    device: usize,
+    tile: usize,
+    plan: &mut crate::memory::MemoryPlan,
+) -> Result<(Vec<crate::primer::RawSite>, f64)> {
     use crate::primer::RawSite;
+    plan.admit()?;
+    check_runtime()?;
     if !(1..=16_777_216).contains(&tile) {
         bail!("invalid CUDA scan tile size");
     }
@@ -547,8 +574,9 @@ pub fn primer_sites(
     let start = std::time::Instant::now();
     let context =
         CudaContext::new(device).context("CUDA device initialization failed; no CPU fallback")?;
+    plan.check_device(&context)?;
     let stream = context.default_stream();
-    let ptx = compile_ptx(PRIMER_KERNEL).context("NVRTC kernel compilation failed")?;
+    let ptx = compiled(PRIMER_KERNEL).context("NVRTC kernel compilation failed")?;
     let module = context.load_module(ptx)?;
     let kernel = module.load_function("primer_scan")?;
     let packed = stream
@@ -634,6 +662,11 @@ pub fn primer_sites(
                     break found;
                 }
                 capacity = found.next_power_of_two();
+                plan.scratch_bytes = capacity.saturating_mul(12).saturating_add(8);
+                plan.admit()?;
+                if (context.mem_get_info()?.0 as u64) < plan.scratch_bytes {
+                    bail!("not enough free VRAM to grow the primer result buffer");
+                }
                 out_end = stream.alloc_zeros::<u64>(capacity as usize)?;
                 out_info = stream.alloc_zeros::<u32>(capacity as usize)?;
             };

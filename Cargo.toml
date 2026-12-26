@@ -10,7 +10,7 @@ repository = "https://github.com/light-suzuki/gpublast"
 
 [features]
 default = []
-cuda = ["dep:cudarc", "dep:libc"]
+cuda = ["dep:cudarc"]
 
 [dependencies]
 anyhow = "1.0"
@@ -22,9 +22,6 @@ blake3 = "1.5"
 tempfile = "3.10"
 rayon = "1.10"
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["driver", "nvrtc", "std", "dynamic-loading", "cuda-12080"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = { version = "0.2", optional = true }
 
 [profile.release]
 lto = "thin"
