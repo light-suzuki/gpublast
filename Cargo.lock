@@ -268,7 +268,6 @@ dependencies = [
  "clap",
  "cudarc",
  "flate2",
- "libc",
  "rayon",
  "serde",
  "serde_json",

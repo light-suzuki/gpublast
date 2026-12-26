@@ -4,6 +4,7 @@ pub mod align;
 pub mod cuda;
 pub mod db;
 pub mod fasta;
+pub mod memory;
 pub mod primer;
 pub mod search;
 pub mod seed;

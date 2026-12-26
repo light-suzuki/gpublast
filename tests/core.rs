@@ -569,6 +569,31 @@ fn containment_drops_redundant_alignments_but_keeps_the_best() {
 }
 
 #[test]
+fn constrained_memory_falls_back_only_for_auto() {
+    let (_d, db) = database(">s\nACGTACGTACGTACGTACGT\n");
+    let q = queries(">a\nACGTACGTACGT\n");
+    let mut o = Options {
+        vram_bytes: Some(1),
+        auto_device_scan_bases: 0,
+        ..Default::default()
+    };
+    let cpu = search::run(&db, &q, &o).unwrap();
+    o.backend = search::Backend::Auto;
+    let r = search::run(&db, &q, &o).unwrap();
+    assert_eq!(cpu.hits, r.hits);
+    assert!(r
+        .stats
+        .auto
+        .unwrap()
+        .device_error
+        .unwrap()
+        .contains("VRAM budget"));
+    assert!(r.stats.memory.required() > 1);
+    o.backend = search::Backend::Cuda;
+    assert!(search::run(&db, &q, &o).is_err());
+}
+
+#[test]
 fn fair_caps_and_strict_batches_preserve_query_order() {
     let (_tmp, db) = database(">s\nACGTACGTACGTACGTACGTACGT\n");
     let q = queries(">z\nACGTACGT\n>a\nACGTACGT\n>m\nACGTACGT\n");

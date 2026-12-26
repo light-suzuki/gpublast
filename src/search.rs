@@ -75,6 +75,7 @@ pub struct Options {
     pub seed_batch: usize,
     /// Round-robin allocation of the global hit budget, in query-ID order.
     pub fair_hits: bool,
+    pub vram_bytes: Option<u64>,
     pub max_hits: usize,
     /// Keep at most this many best hits per query before the global cap.
     pub max_hits_per_query: Option<usize>,
@@ -112,6 +113,7 @@ impl Default for Options {
             max_seeds: 1_000_000,
             seed_batch: SEED_BATCH,
             fair_hits: false,
+            vram_bytes: None,
             max_hits: 10_000,
             max_hits_per_query: None,
             min_score: 20,
@@ -226,6 +228,7 @@ pub struct Stats {
     pub largest_seed_batch: usize,
     pub estimated_seed_buffer_bytes: usize,
     pub candidate_record_bytes: usize,
+    pub memory: crate::memory::MemoryPlan,
     pub fair_hits: bool,
     pub extensions: usize,
     pub total_hits: usize,
@@ -1266,6 +1269,16 @@ pub struct Warm {
     handle: std::cell::Cell<Option<ContextHandle>>,
 }
 
+#[cfg(feature = "cuda")]
+impl Drop for Warm {
+    fn drop(&mut self) {
+        // Even error paths must finish driver initialization before exit.
+        if let Some(worker) = self.handle.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl Warm {
     /// Whether the initialization is still running, unused by the search.
     /// Exiting meanwhile runs the CUDA driver's exit handlers alongside it,
@@ -1293,7 +1306,9 @@ pub fn warm_up(options: &Options, db_bases: Option<u64>) -> Warm {
     let wanted = match options.backend {
         Backend::Cpu => false,
         Backend::Cuda => true,
-        Backend::Auto => device_dp || db_bases.is_none_or(|b| b >= options.auto_device_scan_bases),
+        // Defer speculative DP-only initialization until extension counts
+        // are known. Small CPU jobs never start a CUDA driver thread.
+        Backend::Auto => db_bases.is_some_and(|b| b >= options.auto_device_scan_bases),
     };
     #[cfg(feature = "cuda")]
     if wanted {
@@ -1305,7 +1320,7 @@ pub fn warm_up(options: &Options, db_bases: Option<u64>) -> Warm {
             }))),
         };
     }
-    let _ = wanted;
+    let _ = (wanted, device_dp);
     Warm::default()
 }
 
@@ -1332,15 +1347,16 @@ impl<'w> Device<'w> {
         }
     }
 
-    fn ready(&mut self) -> std::result::Result<(), String> {
+    fn ready(&mut self, plan: &mut crate::memory::MemoryPlan) -> std::result::Result<(), String> {
+        plan.admit().map_err(|e| e.to_string())?;
         if self.context.is_none() {
             self.context = Some(match self.warm.handle.take() {
                 Some(handle) => handle.join().ok().flatten(),
                 None => crate::cuda::warm_up(self.index, None),
             });
         }
-        match self.context {
-            Some(Some(_)) => Ok(()),
+        match &self.context {
+            Some(Some(ctx)) => plan.check_device(ctx).map_err(|e| e.to_string()),
             _ => Err(format!("CUDA device {} initialization failed", self.index)),
         }
     }
@@ -1352,7 +1368,8 @@ impl<'w> Device<'w> {
         Self(std::marker::PhantomData)
     }
 
-    fn ready(&mut self) -> std::result::Result<(), String> {
+    fn ready(&mut self, plan: &mut crate::memory::MemoryPlan) -> std::result::Result<(), String> {
+        plan.admit().map_err(|e| e.to_string())?;
         Err("CUDA support not compiled".into())
     }
 }
@@ -1403,7 +1420,17 @@ pub fn run_warm(
     });
     // `Auto` wants the device for a stage: whether it is usable, recording
     // why not.
-    let usable = |device: &mut Device, auto: &mut Option<AutoChoice>| match device.ready() {
+    let mut memory = crate::memory::MemoryPlan::search(
+        db,
+        options.scan_tile,
+        unique_words,
+        index.oriented.iter().map(|o| o.bases.len()).sum(),
+        matches!(options.mode, Mode::Gapped) && options.gapped_dp == GappedDp::Auto,
+        options.vram_bytes,
+    );
+    let usable = |device: &mut Device,
+                  auto: &mut Option<AutoChoice>,
+                  plan: &mut crate::memory::MemoryPlan| match device.ready(plan) {
         Ok(()) => true,
         Err(e) => {
             if let Some(auto) = auto {
@@ -1417,7 +1444,7 @@ pub fn run_warm(
         Backend::Cuda => true,
         Backend::Auto => {
             db.manifest.total_bases >= options.auto_device_scan_bases
-                && usable(&mut device, &mut auto)
+                && usable(&mut device, &mut auto, &mut memory)
         }
     };
     #[cfg(feature = "cuda")]
@@ -1425,7 +1452,7 @@ pub fn run_warm(
     #[cfg(feature = "cuda")]
     if scan_on_device {
         // Holds the warm-up's context (explicit CUDA reports errors below).
-        let _ = device.ready();
+        device.ready(&mut memory).map_err(anyhow::Error::msg)?;
         match crate::cuda::GpuScanner::new(db, options.device, options.scan_tile) {
             Ok(gpu) => scanner = Some(gpu),
             Err(e) => match auto.as_mut() {
@@ -1534,7 +1561,8 @@ pub fn run_warm(
             }
             candidate
                 && predicted >= options.auto_device_dp_extensions
-                && usable(&mut device, &mut auto)
+                && (auto.as_ref().is_some_and(|s| s.scan == "cuda")
+                    || usable(&mut device, &mut auto, &mut memory))
         }
     };
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
@@ -1748,6 +1776,7 @@ pub fn run_warm(
         largest_seed_batch,
         estimated_seed_buffer_bytes,
         candidate_record_bytes,
+        memory,
         fair_hits: options.fair_hits,
         extensions,
         total_hits,

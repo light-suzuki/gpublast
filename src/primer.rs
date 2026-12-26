@@ -1242,6 +1242,7 @@ pub fn auto_device(bases: u64, primers: usize) -> bool {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DbStats {
+    pub memory: crate::memory::MemoryPlan,
     pub label: String,
     pub bases: u64,
     /// Where the scan ran: "cpu" or "cuda".
