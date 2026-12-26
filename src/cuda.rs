@@ -568,6 +568,17 @@ pub fn primer_sites_with_plan(
     tile: usize,
     plan: &mut crate::memory::MemoryPlan,
 ) -> Result<(Vec<crate::primer::RawSite>, f64)> {
+    primer_sites_inner(db, patterns, device, tile, plan, None)
+}
+
+pub(crate) fn primer_sites_inner(
+    db: &Database,
+    patterns: &crate::primer::Patterns,
+    device: usize,
+    tile: usize,
+    plan: &mut crate::memory::MemoryPlan,
+    resident: Option<&GpuScanner>,
+) -> Result<(Vec<crate::primer::RawSite>, f64)> {
     use crate::primer::RawSite;
     plan.admit()?;
     check_runtime()?;
@@ -585,17 +596,28 @@ pub fn primer_sites_with_plan(
         bail!("invalid primer key table");
     }
     let start = std::time::Instant::now();
-    let context =
-        CudaContext::new(device).context("CUDA device initialization failed; no CPU fallback")?;
+    let context = match resident {
+        Some(gpu) => Arc::clone(&gpu.context),
+        None => CudaContext::new(device)
+            .context("CUDA device initialization failed; no CPU fallback")?,
+    };
     plan.check_device(&context)?;
     let stream = context.default_stream();
     let ptx = compiled(PRIMER_KERNEL).context("NVRTC kernel compilation failed")?;
     let module = context.load_module(ptx)?;
     let kernel = module.load_function("primer_scan")?;
-    let packed = stream
-        .clone_htod(&db.packed)
-        .context("database does not fit device memory or transfer failed")?;
-    let ambiguity = stream.clone_htod(&db.ambiguity)?;
+    let owned;
+    let (packed, ambiguity) = if let Some(gpu) = resident {
+        (&gpu.packed, &gpu.ambiguity)
+    } else {
+        owned = (
+            stream
+                .clone_htod(&db.packed)
+                .context("database does not fit device memory or transfer failed")?,
+            stream.clone_htod(&db.ambiguity)?,
+        );
+        (&owned.0, &owned.1)
+    };
     let value = stream.clone_htod(&patterns.value)?;
     let care = stream.clone_htod(&patterns.care)?;
     let three = stream.clone_htod(&patterns.three)?;
@@ -637,9 +659,9 @@ pub fn primer_sites_with_plan(
             let found = loop {
                 stream.memset_zeros(&mut count)?;
                 let mut launch = stream.launch_builder(&kernel);
-                launch.arg(&packed);
+                launch.arg(packed);
                 launch.arg(&packed_len);
-                launch.arg(&ambiguity);
+                launch.arg(ambiguity);
                 launch.arg(&amb_len);
                 launch.arg(&meta.offset);
                 launch.arg(&meta.length);

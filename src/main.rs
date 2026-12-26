@@ -1,3 +1,4 @@
+mod session;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gpublast::{
@@ -30,6 +31,8 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     Db(DbArgs),
+    /// Reuse one database for a sequential JSON Lines stream on stdin.
+    Session(session::Args),
     Search(Box<SearchArgs>),
     /// In-silico PCR: binding sites, products and restriction digests of
     /// primer pairs against one or more DBs (e.g. CAPS markers across cultivars).
@@ -309,6 +312,7 @@ fn parse_x_drop(value: &str) -> Result<XDrop, String> {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Db(args) => run_db(args.command),
+        Command::Session(args) => session::run(args),
         Command::Search(args) => run_search(*args),
         Command::Primer(args) => run_primer(*args),
         Command::Enzymes => {
@@ -411,8 +415,8 @@ fn write_new<F: FnOnce(&mut dyn Write) -> Result<()>>(path: &Path, f: F) -> Resu
     Ok(())
 }
 
-fn run_search(args: SearchArgs) -> Result<()> {
-    let options = Options {
+fn search_options(args: &SearchArgs) -> Options {
+    Options {
         backend: args.backend,
         mode: args.mode,
         strand: args.strand,
@@ -450,7 +454,11 @@ fn run_search(args: SearchArgs) -> Result<()> {
         gapped_dp: args.gapped_dp,
         device: args.device,
         scan_tile: args.scan_tile,
-    };
+    }
+}
+
+fn run_search(args: SearchArgs) -> Result<()> {
+    let options = search_options(&args);
     options.validate()?;
     rayon::ThreadPoolBuilder::new()
         .num_threads(args.threads)
@@ -554,7 +562,7 @@ fn equals_in_db_path_is_not_a_label_separator() {
     }
 }
 
-fn run_primer(args: PrimerArgs) -> Result<()> {
+fn primer_rules(args: &PrimerArgs) -> Result<(SiteRules, PcrRules)> {
     let site_rules = SiteRules {
         max_mismatches: args.max_mismatches,
         three_prime_window: args.three_prime_window,
@@ -574,6 +582,11 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
     if matches!(args.backend, Backend::Cuda) {
         bail!("CUDA support not compiled; rebuild with --features cuda. No CPU fallback was used");
     }
+    Ok((site_rules, pcr_rules))
+}
+
+fn run_primer(args: PrimerArgs) -> Result<()> {
+    let (site_rules, pcr_rules) = primer_rules(&args)?;
     if args.summary.is_none()
         && args.out.is_none()
         && args.sites.is_none()
@@ -621,72 +634,120 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
         let database = db::load(path)?;
         annotations.load(label, &database.manifest)?;
         let load_seconds = t.elapsed().as_secs_f64();
-        let t = Instant::now();
-        let device = match args.backend {
-            Backend::Cpu => false,
-            Backend::Cuda => true,
-            Backend::Auto => args.auto_scan_bases.map_or_else(
-                || primer::auto_device(database.manifest.total_bases, set.primers.len()),
-                |n| database.manifest.total_bases >= n,
-            ),
-        };
-        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-        let mut memory = gpublast::memory::MemoryPlan::primer(
-            &database,
-            args.scan_tile,
-            &patterns,
-            args.vram_mib.map(|n| u64::from(n) << 20),
-        );
-        let mut device_error = None;
-        #[cfg(feature = "cuda")]
-        let on_device = if device {
-            match gpublast::cuda::primer_sites_with_plan(
-                &database,
-                &patterns,
-                args.device,
-                args.scan_tile,
-                &mut memory,
-            ) {
-                Ok(found) => Some(found),
-                Err(e) if args.backend == Backend::Auto => {
-                    device_error = Some(format!("{e:#}"));
-                    None
-                }
-                Err(e) => return Err(e),
-            }
-        } else {
-            None
-        };
-        #[cfg(not(feature = "cuda"))]
-        let on_device: Option<(Vec<primer::RawSite>, f64)> = {
-            if device {
-                device_error = Some("CUDA support not compiled".to_owned());
-            }
-            None
-        };
-        let (raw, init, scan_backend) = match on_device {
-            Some((raw, init)) => (raw, Some(init), "cuda"),
-            None => (primer::scan_cpu(&database, &patterns), None, "cpu"),
-        };
-        let scan_seconds = t.elapsed().as_secs_f64();
-        let mut r = primer::report(
-            &database,
+        let mut resident = search::Session::new(&database);
+        let mut r = screen_db(
+            &args,
+            &mut resident,
             label,
             &set,
             &patterns,
-            &raw,
             &pcr_rules,
             args.sites.is_some(),
-        );
+            false,
+        )?;
         r.stats.load_seconds = load_seconds;
-        r.stats.memory = memory;
-        r.stats.scan_seconds = scan_seconds;
-        r.stats.device_init_seconds = init;
-        r.stats.scan_backend = scan_backend;
-        r.stats.device_error = device_error;
         eprintln!("{}", serde_json::to_string(&r.stats)?);
         reports.push(r);
     }
+    finish_primer(
+        args,
+        set,
+        reports,
+        annotations,
+        patterns,
+        site_rules,
+        pcr_rules,
+        start,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn screen_db(
+    args: &PrimerArgs,
+    session: &mut search::Session<'_>,
+    label: &str,
+    set: &PrimerSet,
+    patterns: &Patterns,
+    pcr_rules: &PcrRules,
+    keep_sites: bool,
+    retain: bool,
+) -> Result<primer::DbReport> {
+    let database = session.database();
+    let t = Instant::now();
+    let device = match args.backend {
+        Backend::Cpu => false,
+        Backend::Cuda => true,
+        Backend::Auto => args.auto_scan_bases.map_or_else(
+            || primer::auto_device(database.manifest.total_bases, set.primers.len()),
+            |n| database.manifest.total_bases >= n,
+        ),
+    };
+    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+    let mut memory = gpublast::memory::MemoryPlan::primer(
+        database,
+        args.scan_tile,
+        patterns,
+        args.vram_mib.map(|n| u64::from(n) << 20),
+    );
+    let mut device_error = None;
+    #[cfg(feature = "cuda")]
+    let on_device = if device {
+        let result = if retain {
+            session.primer_sites(patterns, args.device, args.scan_tile, &mut memory)
+        } else {
+            gpublast::cuda::primer_sites_with_plan(
+                database,
+                patterns,
+                args.device,
+                args.scan_tile,
+                &mut memory,
+            )
+        };
+        match result {
+            Ok(found) => Some(found),
+            Err(e) if args.backend == Backend::Auto => {
+                device_error = Some(format!("{e:#}"));
+                None
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "cuda"))]
+    let on_device: Option<(Vec<primer::RawSite>, f64)> = {
+        if device {
+            device_error = Some("CUDA support not compiled".to_owned());
+        }
+        None
+    };
+    let (raw, init, scan_backend) = match on_device {
+        Some((raw, init)) => (raw, Some(init), "cuda"),
+        None => (primer::scan_cpu(database, patterns), None, "cpu"),
+    };
+    let scan_seconds = t.elapsed().as_secs_f64();
+    let mut r = primer::report(database, label, set, patterns, &raw, pcr_rules, keep_sites);
+
+    r.stats.memory = memory;
+    r.stats.scan_seconds = scan_seconds;
+    r.stats.device_init_seconds = init;
+    r.stats.scan_backend = scan_backend;
+    r.stats.device_error = device_error;
+    let _ = retain;
+    Ok(r)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_primer(
+    args: PrimerArgs,
+    set: PrimerSet,
+    reports: Vec<primer::DbReport>,
+    annotations: Annotations,
+    patterns: Patterns,
+    site_rules: SiteRules,
+    pcr_rules: PcrRules,
+    start: Instant,
+) -> Result<()> {
     if let Some(path) = &args.locus_summary {
         let resolution = locus::Resolution {
             gap: usize::try_from(args.gel_gap)?,

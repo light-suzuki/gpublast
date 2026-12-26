@@ -12,6 +12,8 @@ pub struct MemoryPlan {
     pub free_bytes: Option<u64>,
     pub limit_bytes: Option<u64>,
     pub reused: bool,
+    #[serde(default)]
+    pub resident_bytes: u64,
 }
 
 impl MemoryPlan {
@@ -55,11 +57,7 @@ impl MemoryPlan {
                 bail!("estimated CUDA buffers require {} bytes, above the configured VRAM budget of {limit} bytes",self.required());
             }
         }
-        let incremental = if self.reused {
-            self.query_bytes.saturating_add(self.traceback_bytes)
-        } else {
-            self.required()
-        };
+        let incremental = self.required().saturating_sub(self.resident_bytes);
         if let Some(free) = self.free_bytes {
             if incremental > free {
                 bail!("estimated CUDA allocation requires {incremental} bytes, only {free} bytes free; use a smaller scan tile or CPU");
