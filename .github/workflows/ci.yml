@@ -29,6 +29,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --release
       - run: python3 scripts/smoke_test.py --binary target/release/gpublast
+      - run: python3 scripts/test_shard_search.py --binary target/release/gpublast
       - run: PYTHONPATH=python/src GPUBLAST_BINARY=target/release/gpublast python3 python/test_session.py
       - run: python3 scripts/benchmark.py --binary target/release/gpublast --out benchmark.json
       - run: python3 scripts/genome_eval/benchmark.py --binary target/release/gpublast --out alignment

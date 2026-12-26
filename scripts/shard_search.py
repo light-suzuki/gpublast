@@ -169,10 +169,13 @@ def search(args, device, job, root):
     backend, ordinal, *budget = device.split(":")
     out, stats = root / f"{job_id}.tsv", root / f"{job_id}.json"
     local = min(args.max_hits, args.max_hits_per_query or args.max_hits)
+    # Each worker hit needs a seed. Avoid overflowing the CLI's usize
+    # when expanding a large per-query cap across the whole batch.
+    worker_limit = min(args.max_seeds, local * len(names))
     command = [args.binary, "search", "--db", db, "--query", query, "--backend", backend,
                "--threads", str(args.threads), "--mode", args.mode, "--strand", args.strand,
                "--word-size", str(args.word_size), "--min-score", str(args.min_score),
-               "--max-seeds", str(args.max_seeds), "--max-hits", str(local*len(names)),
+               "--max-seeds", str(args.max_seeds), "--max-hits", str(worker_limit),
                "--max-hits-per-query", str(local), "--out", out, "--stats", stats]
     if backend == "cuda":
         command += ["--device", ordinal]

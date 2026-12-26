@@ -49,7 +49,7 @@ def main():
         shards = ["--db", f"B={root / 'B'}", "--db", f"A={root / 'A'}"]
         repeated = ["--db", f"C={root / 'C'}", "--db", f"A={root / 'A'}"]
         for index, (mode, budget, cap, fair, namespaced) in enumerate([
-            ("ungapped", 1000, 0, False, False),
+            ("ungapped", sys.maxsize, 0, False, False),
             ("ungapped", 5, 3, False, False),
             ("seeds", 7, 5, True, False),
             ("gapped", 3, 0, True, False),

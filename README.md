@@ -460,6 +460,12 @@ presets and a significance TSV](docs/SIGNIFICANCE.md) support a restricted
 ungapped model. Unsupported statistical settings fail explicitly.
 See [locus comparisons](docs/LOCUS.md) for mapped reference intervals.
 
+For independent reference databases or query batches, the optional
+[shard scheduler](docs/SHARD_SEARCH.md) assigns work to named CPU and
+CUDA workers and merges raw search results. The documented checks cover
+CPU workers and one GPU with a CPU worker. Scaling across physical GPUs
+remains unmeasured.
+
 ## Validation and benchmarking
 
 ```bash
