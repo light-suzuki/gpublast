@@ -195,6 +195,16 @@ pub struct Hit {
 }
 
 #[derive(Debug, Serialize)]
+pub struct QueryTruncation {
+    /// One-based position in the query input, independent of lexical hit order.
+    pub query_number: usize,
+    pub total_hits: usize,
+    pub emitted_hits: usize,
+    pub dropped_by_query_cap: usize,
+    pub dropped_by_global_cap: usize,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Stats {
     pub query_count: usize,
     pub unique_words: usize,
@@ -209,6 +219,8 @@ pub struct Stats {
     pub total_hits: usize,
     pub emitted_hits: usize,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub truncated_queries: Vec<QueryTruncation>,
     pub threads: usize,
     pub index_seconds: f64,
     /// Includes `device_init_seconds` for the CUDA backend.
@@ -1616,6 +1628,26 @@ pub fn run_warm(
     candidates.par_sort_unstable_by(Candidate::order);
     candidates.dedup_by(|a, b| a.order(b) == Ordering::Equal);
     let total_hits = candidates.len();
+    // Account for entirely omitted queries before either cap discards their rows.
+    let mut truncated_queries = Vec::new();
+    let per_query_cap = options.max_hits_per_query.unwrap_or(usize::MAX);
+    if total_hits > options.max_hits.min(per_query_cap) {
+        let mut remaining = options.max_hits;
+        for group in candidates.chunk_by(|a, b| a.query_rank == b.query_rank) {
+            let after_query_cap = group.len().min(per_query_cap);
+            let emitted_hits = after_query_cap.min(remaining);
+            remaining -= emitted_hits;
+            if emitted_hits < group.len() {
+                truncated_queries.push(QueryTruncation {
+                    query_number: group[0].query as usize + 1,
+                    total_hits: group.len(),
+                    emitted_hits,
+                    dropped_by_query_cap: group.len() - after_query_cap,
+                    dropped_by_global_cap: after_query_cap - emitted_hits,
+                });
+            }
+        }
+    }
     if let Some(limit) = options.max_hits_per_query {
         // Sorted by query first, so each query's best hits are contiguous.
         let mut current = None;
@@ -1644,6 +1676,7 @@ pub fn run_warm(
         total_hits,
         emitted_hits: hits.len(),
         truncated: total_hits > hits.len(),
+        truncated_queries,
         threads: rayon::current_num_threads(),
         index_seconds,
         seed_seconds,

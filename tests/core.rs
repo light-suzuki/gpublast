@@ -71,6 +71,7 @@ fn fasta_errors_and_failed_build_cleanup() {
         ">x\n>x\nA",
         ">x\nA\n>x\nT",
         ">x\nAC?T",
+        ">id broken\rdescription\nACGT\n",
         ">x\n",
     ] {
         assert!(
@@ -80,10 +81,12 @@ fn fasta_errors_and_failed_build_cleanup() {
     }
     let tmp = tempfile::tempdir().unwrap();
     let input = tmp.path().join("bad.fa");
-    std::fs::write(&input, ">x\nAC?T").unwrap();
     let out = tmp.path().join("db");
-    assert!(db::build(&input, &out).is_err());
-    assert!(!out.exists());
+    for malformed in [">x\nAC?T", ">x broken\rdescription\nN\n"] {
+        std::fs::write(&input, malformed).unwrap();
+        assert!(db::build(&input, &out).is_err());
+        assert!(!out.exists());
+    }
     std::fs::create_dir(&out).unwrap();
     std::fs::write(out.join("keep"), "precious").unwrap();
     assert!(db::build(&input, &out).is_err());
@@ -91,6 +94,12 @@ fn fasta_errors_and_failed_build_cleanup() {
         std::fs::read_to_string(out.join("keep")).unwrap(),
         "precious"
     );
+}
+
+#[test]
+fn utf8_bom_is_not_sequence_data() {
+    let q = queries("\u{feff}>sample\r\nN\r\n");
+    assert_eq!(q[0].id, "sample");
 }
 
 #[test]
@@ -256,6 +265,48 @@ fn deterministic_post_filter_truncation() {
     assert_eq!(a.stats.emitted_hits, 2);
     assert_eq!(a.stats.total_hits, 6);
     assert!(a.stats.truncated);
+}
+
+#[test]
+fn truncation_reports_each_affected_input_record_even_when_fully_omitted() {
+    let (_tmp, db) = database(">r\nACGTACGTACGT\n");
+    let q = queries(">z\nACGT\n>no_hits\nNNNN\n>a\nACGT\n");
+    for backend in [search::Backend::Cpu, search::Backend::Auto] {
+        let options = Options {
+            backend,
+            mode: Mode::Seeds,
+            word_size: 4,
+            min_score: 0,
+            ..Options::default()
+        };
+        let all = search::run(&db, &q, &options).unwrap();
+        assert_eq!(all.stats.total_hits, 12);
+        assert!(all.stats.truncated_queries.is_empty());
+        assert!(serde_json::to_value(&all.stats)
+            .unwrap()
+            .get("truncated_queries")
+            .is_none());
+        let limited = search::run(
+            &db,
+            &q,
+            &Options {
+                max_hits: 2,
+                max_hits_per_query: Some(3),
+                ..options
+            },
+        )
+        .unwrap();
+        assert_eq!(limited.hits, all.hits[..2]);
+        assert_eq!(
+            serde_json::to_value(limited.stats.truncated_queries).unwrap(),
+            serde_json::json!([
+                {"query_number":3, "total_hits":6, "emitted_hits":2,
+                 "dropped_by_query_cap":3, "dropped_by_global_cap":1},
+                {"query_number":1, "total_hits":6, "emitted_hits":0,
+                 "dropped_by_query_cap":3, "dropped_by_global_cap":3}
+            ])
+        );
+    }
 }
 
 #[test]

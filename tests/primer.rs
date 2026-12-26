@@ -503,6 +503,21 @@ fn pair_file_parsing() {
     };
     assert_eq!(names(0), ["AluI", "HinfI", "EcoRI"]);
     assert_eq!(names(1), ["AluI", "TaqI", "MspI"]);
+    std::fs::write(&path, "\u{feff}sample\tACGTACGTACGT\tTTTTTTTTTTTT\n").unwrap();
+    assert_eq!(PrimerSet::read(&path, &[]).unwrap().pairs[0].name, "sample");
+    for first in [
+        "bad\tINVALID\tACGTACGTACGT",
+        "bad\t\tACGTACGTACGT",
+        "\tACGTACGTACGT\tTTTTTTTTTTTT",
+    ] {
+        std::fs::write(
+            &path,
+            format!("{first}\ngood\tACGTACGTACGT\tTTTTTTTTTTTT\n"),
+        )
+        .unwrap();
+        let err = PrimerSet::read(&path, &[]).unwrap_err();
+        assert!(err.to_string().contains("line 1"));
+    }
     for bad in [
         "A\tACGTNACGTACGTA\tACGTACGTACGTAC\n",
         "A\tACGT\tACGTACGTACGTAC\n",
