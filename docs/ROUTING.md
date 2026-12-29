@@ -35,6 +35,8 @@ python3 scripts/genome_eval/prepare_route.py --binary /path/to/gpublast \
 
 Recalibrate after changing computer, program versions, reference or thread count. The CLI checks the declared versions, reference and index manifest against the profile and checks index sizes and modification times. These cheap checks do not verify the installed executables or rehash the indexes per query. The benchmark verifies the versions and index hashes before timing. The profile records its worker count. Use `--profile` for a different calibration of the same bundle.
 
+Use the same BLAST+ environment for calibration and subsequent searches. To opt out of [NCBI usage reporting](https://www.ncbi.nlm.nih.gov/sites/books/NBK569851/) for the current shell, set `$env:BLAST_USAGE_REPORT='false'` in PowerShell or `export BLAST_USAGE_REPORT=false` in bash before both steps. The router inherits the environment.
+
 ### Hardware and transfer costs
 
 Calibration prints the GPU model, free and total VRAM, PCIe generation and lane count when available, measured host-to-device throughput and estimated VRAM requirements. The memory lower bounds use the packed reference, ambiguity bits, scan scratch space and the default gapped traceback allocation. Allow extra memory for the query, driver, context and optional masks.
@@ -59,6 +61,15 @@ This writes a new file. The router compares the increase in database read time a
 - An offline Lasso model of log latency is evaluated beside a table of measured medians. The CLI reads the small table. The validation panel screens decisions before use. It is part of calibration, not an independent estimate of future performance.
 - A single engine handles one FASTA file. All lengths must be within 10% of one tested length. The router uses the closest measured count within the tested range. For a mixed or untested batch it uses blastn for mapping or the requested BLAST+ task for local search. If every decision uses that same fallback, it can skip reading the queries during classification. Errors and truncated GPUBLAST results do not publish a partial file.
 - A bundle built for one reference is local to its indexes. The runtime needs the relevant programs on PATH. The CUDA build needs the driver and compatible NVRTC libraries. Runtime failures are reported explicitly.
+
+### Independent placement check
+
+Keep the profile fixed and sample a third panel with a different seed. Compare the routed result against both BLAST+ tasks and both minimap2 presets. This writes one JSON record per length to `audit/audit.jsonl` and leaves the profile unchanged.
+
+```sh
+python3 scripts/genome_eval/audit_route.py --binary /path/to/gpublast \
+  --reference genome.fa --bundle plants --out audit
+```
 
 ### Testing
 

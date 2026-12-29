@@ -28,6 +28,21 @@ def versions_of(a):
             for x, flag in zip(engines, ("--version", "-version", "--version"))]
 
 
+def generate(reference, prefix, count, length, seed):
+    subprocess.run([sys.executable, "-X", "utf8", HERE / "make_truth_queries.py",
+                    reference, prefix, "--n", str(count), "--len", str(length),
+                    "--seed", str(seed + length)], check=True, timeout=600)
+    query = prefix.with_suffix(".fa")
+    truth = prefix.with_suffix(".truth.tsv")
+    rng = random.Random(seed + length)
+    with query.open("a", encoding="ascii") as q, truth.open("a", encoding="ascii") as t:
+        for i in range(max(4, count // 10)):
+            seq = "".join(rng.choices("ACGT", k=length))
+            q.write(f">negative{i}\n{seq}\n")
+            t.write(f"negative{i}\t*\t0\t0\t.\t-1\t0\n")
+    return query, truth
+
+
 def prepare(a):
     root = a.bundle
     root.mkdir(parents=True)
@@ -61,17 +76,7 @@ def prepare(a):
     for split, seed in [("train", 741), ("test", 992)]:
         for length, size in LENGTHS.items():
             prefix = root / f"{split}-{length}"
-            subprocess.run([sys.executable, "-X", "utf8", HERE / "make_truth_queries.py", ref, prefix,
-                            "--n", str(size), "--len", str(length), "--seed", str(seed + length)],
-                           check=True, timeout=600)
-            rng = random.Random(seed + length)
-            fasta = prefix.with_suffix(".fa")
-            labels = prefix.with_suffix(".truth.tsv")
-            with fasta.open("a") as q, labels.open("a") as truth:
-                for i in range(max(4, size // 10)):
-                    seq = "".join(rng.choices("ACGT", k=length))
-                    q.write(f">negative{i}\n{seq}\n")
-                    truth.write(f"negative{i}\t*\t0\t0\t.\t-1\t0\n")
+            fasta, labels = generate(ref, prefix, size, length, seed)
             fq = fasta.read_bytes().splitlines(keepends=True)
             gt = labels.read_bytes().splitlines(keepends=True)
             # Keep small batches in the timing set. Score the full held-out

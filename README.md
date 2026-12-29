@@ -5,6 +5,7 @@
 The new `route` command can select BLAST+, minimap2 or GPUBLAST CUDA
 for a nucleotide FASTA. [Prepare a reference](docs/ROUTING.md#prepare-a-reference-once)
 on the target machine to measure speed, origin accuracy and GPU resources.
+See [TAIR10 measurements on Windows and WSL2](docs/ROUTING_MEASUREMENTS.md).
 
 ```sh
 gpublast route --bundle plants -q query.fa -o placements.tsv
