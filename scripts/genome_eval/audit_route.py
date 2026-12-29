@@ -1,0 +1,60 @@
+"""Check a frozen map profile on a third panel, without updating any decisions."""
+import argparse
+import json
+import subprocess
+from pathlib import Path
+
+from origin_metrics import score
+from route_benchmark import LENGTHS, arguments, digest, generate, versions_of
+
+
+def audit(a):
+    profile = a.profile or a.bundle / "profile.json"
+    info = json.loads(profile.read_text())
+    a.threads = info["threads"]
+    a.purpose = "map"
+    if (info["task"] != "map" or digest(a.reference) != info["reference_sha256"]
+            or versions_of(a) != [info["gp_version"], *info["versions"][1:]]):
+        raise ValueError("a matching map profile, FASTA and executable versions are required")
+    if a.seed in (741, 992):
+        raise ValueError("select a different seed from training and validation")
+    a.out.mkdir(parents=True)
+    with (a.out / "audit.jsonl").open("x", encoding="utf-8") as log:
+        for length, count in LENGTHS.items():
+            query, truth = generate(a.reference, a.out / str(length), count, length, a.seed)
+            dest = a.out / f"{length}-routed.tsv"
+            plan = json.loads(subprocess.check_output(
+                [a.binary, "route", "--bundle", a.bundle, "--profile", profile,
+                 "--query", query, "--out", dest, "--blastn", a.blastn,
+                 "--minimap2", a.minimap2], timeout=600))
+            if not plan["executed"]:
+                raise ValueError("search was not executed")
+            fmt = {"gpublast-tsv": "gp", "blast-outfmt6": "blast", "paf": "paf"}[plan["format"]]
+            if fmt == "gp" and plan.get("backend") != "cuda":
+                raise ValueError("unexpected GPU backend")
+            metrics = {"routed": score(dest, fmt, truth)}
+            for engine in ("blastn", "megablast", "sr", "map-ont"):
+                fmt, cmd = arguments(a, engine, query)
+                path = a.out / f"{length}-{engine}.tsv"
+                with path.open("xb") as output:
+                    subprocess.run(cmd, stdout=output, check=True, timeout=600)
+                if plan["engine"] == engine and digest(path) != digest(dest):
+                    raise ValueError("native and routed output differ")
+                metrics[engine] = score(path, fmt, truth)
+            record = dict(length=length, seed=a.seed, profile_sha256=digest(profile),
+                          query_sha256=digest(query), decision=plan, metrics=metrics)
+            print(json.dumps(record), file=log, flush=True)
+            print(length, plan["engine"], {k: m["best"] for k, m in metrics.items()}, flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bundle", required=True, type=Path)
+    parser.add_argument("--profile", type=Path)
+    parser.add_argument("--binary", required=True)
+    parser.add_argument("--reference", required=True, type=Path)
+    parser.add_argument("--seed", type=int, default=1701)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--blastn", default="blastn")
+    parser.add_argument("--minimap2", default="minimap2")
+    audit(parser.parse_args())
