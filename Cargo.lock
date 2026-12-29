@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "gpublast"
-version = "0.7.0-alpha.1"
+version = "0.8.0-alpha.1"
 dependencies = [
  "anyhow",
  "blake3",

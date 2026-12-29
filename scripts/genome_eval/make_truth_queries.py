@@ -43,12 +43,18 @@ rng = random.Random(a.seed)
 g = read_fasta(a.genome)
 chroms = [c for c, s in g.items() if len(s) > 100000]
 weights = [len(g[c]) for c in chroms]
+if not chroms:
+    ap.error("need at least one sequence longer than 100,000 bases")
 # divergence tiers: identical, 1%, 3%, 5%, 10% substitutions, with 0-3 indels
 tiers = [(0.0, 0), (0.01, 1), (0.03, 2), (0.05, 3), (0.10, 3)]
 with open(a.out + ".fa", "w") as fq, open(a.out + ".truth.tsv", "w") as ft:
     ft.write("qid\tchrom\tstart\tend\tstrand\tsub_rate\tindels\n")
     i = 0
+    attempts = 0
     while i < a.n:
+        attempts += 1
+        if attempts > max(10000, 1000 * a.n):
+            ap.error("could not sample enough fragments without ambiguous N bases")
         c = rng.choices(chroms, weights)[0]
         st = rng.randrange(0, len(g[c]) - a.len)
         frag = g[c][st:st + a.len]

@@ -1,10 +1,27 @@
 # GPUBLAST
 
-Independent, nucleotide-only, Rust/CUDA seed-and-extend search. Not an NCBI
-BLAST fork. `--backend` is required: `cpu`, `cuda`, or `auto`, which puts
-each stage on the GPU only when the job is large enough for it to pay off.
-Every backend gives the same output. There is no VRAM policy and no
-protein/translated search.
+**0.8.0-alpha.1 · [Experimental task routing](docs/ROUTING.md)**
+
+The new `route` command can select BLAST+, minimap2 or GPUBLAST CUDA
+for a nucleotide FASTA. [Prepare a reference](docs/ROUTING.md#prepare-a-reference-once)
+on the target machine to measure speed, origin accuracy and GPU resources.
+
+```sh
+gpublast route --bundle plants -q query.fa -o placements.tsv
+gpublast route --bundle plants --task blastn -q query.fa -o local.tsv
+gpublast route --bundle plants --task blastn --native -q query.fa -o blast.tsv
+gpublast route --task blastx --blast-db proteins -q query.fa -o translated.tsv
+```
+
+The JSON decision identifies the native output format. Use a named BLAST+
+task with `--native` for BLAST E-values and outfmt 6. Only the mapping
+task can select minimap2. Protein and translated tasks run through
+external BLAST+ programs. Remove `-o` to inspect a plan without executing it.
+
+The independent Rust/CUDA search engine itself supports nucleotides.
+Its existing `search` and `primer` commands require `--backend cpu`,
+`--backend cuda` or `--backend auto`. The router uses only the CUDA backend
+for GPUBLAST. The tools have different scoring and reporting rules.
 
 **0.7.0-alpha.1 — 2026-11-30.** Adds `--backend auto` for `search` and
 `primer`: each stage runs on the GPU only when the job is large enough for the

@@ -1,3 +1,4 @@
+mod route;
 mod session;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -34,6 +35,8 @@ enum Command {
     Db(DbArgs),
     /// Reuse one database for a sequential JSON Lines stream on stdin.
     Session(session::Args),
+    /// Experimental, opt-in task routing. Use --out to execute the plan.
+    Route(route::Args),
     Search(Box<SearchArgs>),
     /// In-silico PCR: binding sites, products and restriction digests of
     /// primer pairs against one or more DBs (e.g. CAPS markers across cultivars).
@@ -329,6 +332,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Db(args) => run_db(args.command),
         Command::Session(args) => session::run(args),
+        Command::Route(args) => route::run(args),
         Command::Search(args) => run_search(*args),
         Command::Primer(args) => run_primer(*args),
         Command::Enzymes => {
