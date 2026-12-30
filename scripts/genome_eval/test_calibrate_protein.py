@@ -90,6 +90,7 @@ class ProteinCalibration(unittest.TestCase):
         output = kwargs["stdout"]
         name = Path(output.name).name
         cuda = cmd[0] == a.binary
+        self.assertEqual("--internal-defer-strand-ties" in cmd, cuda and a.task == "tblastx")
         if cuda:
             self.assertEqual(cmd[1], a.task)
             self.assertEqual(cmd[cmd.index("-d")+1], "subjects.gp")
@@ -128,6 +129,8 @@ class ProteinCalibration(unittest.TestCase):
                      ungapped_cutoff=38, query_records=len(queries), subject_records=2,
                      subject_bytes=self.subject_bytes, emitted_hits=len(records))
         if cuda:
+            if a.task == "tblastx":
+                stats["deferred_strand_ties"] = 0
             if self.change:
                 self.change(name, stats, records)
             output.write(("\t".join(cp.HEAD) + "\n").encode())
@@ -158,7 +161,7 @@ class ProteinCalibration(unittest.TestCase):
                                            min_mean_length=19, max_mean_length=20, max_total_length=312,
                                            engine="cuda", required_bytes=(64 << 20)+100, advantage_ms=20))
                 self.assertEqual(self.profile["task"], task)
-                self.assertEqual(self.profile["version"], 3)
+                self.assertEqual(self.profile["version"], 4 if task == "tblastx" else 3)
                 self.assertEqual(self.profile["gp_version"], "gpublast 1")
                 self.assertEqual(self.profile["blast_version"], "external 1")
                 self.assertEqual(self.profile["hardware"], dict(self.doctor["gpu"], subject_bytes=48))
@@ -333,6 +336,46 @@ class ProteinCalibration(unittest.TestCase):
         case = self.summary["evaluations"][0]["cases"][0]
         self.assertEqual(case["trials_ms"]["cuda"], [96, 96, 96])
         self.assertEqual(case["mismatches"], [])
+
+    def test_tblastx_ties_and_misses_share_one_timed_recheck(self):
+        def change(name, stats, rows):
+            del rows[1:3]
+            stats["emitted_hits"] -= 2
+            stats["deferred_strand_ties"] = 1
+
+        self.args.task = "tblastx"
+        self.change = change
+        row, = self.simulate()
+        self.assertEqual((row["engine"], row["advantage_ms"]), ("cuda", 15))
+        self.assertEqual((self.summary["rescue_trials"], self.summary["rescue_queries"],
+                          self.summary["deferred_strand_ties"], self.summary["cuda_misses"]),
+                         (9, 18, 9, 9))
+        for case in self.summary["evaluations"][0]["cases"]:
+            original = list(cp.records(self.args.bundle / case["query"], True))
+            for rescue in case["rescues"]:
+                self.assertEqual((rescue["queries"], rescue["deferred_strand_ties"],
+                                  rescue["cuda_misses"]), (2, 1, 1))
+                self.assertEqual(list(cp.records(self.args.bundle / rescue["query"], True)),
+                                 original[1:3])
+        self.args.bundle = self.root / "slow tie check"
+        self.times["rescue"] = 16
+        self.assertEqual(self.simulate()[0]["engine"], "native")
+
+    def test_tblastx_requires_valid_deferred_counts(self):
+        self.args.task = "tblastx"
+        for i, value in enumerate((None, False, -1, 1)):
+            with self.subTest(value=value):
+                def change(name, stats, rows):
+                    if value is None:
+                        del stats["deferred_strand_ties"]
+                    else:
+                        stats["deferred_strand_ties"] = value
+
+                self.args.bundle = self.root / f"bad tie count {i}"
+                self.change = change
+                with self.assertRaisesRegex(ValueError, "deferred strand tie"):
+                    self.simulate()
+                self.assertFalse((self.args.bundle / "protein-profile.json").exists())
 
     def test_true_no_hits_are_kept_and_rescue_must_agree_with_full_search(self):
         self.args.query.write_text(fasta(20))

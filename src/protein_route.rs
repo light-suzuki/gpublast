@@ -72,7 +72,8 @@ fn task_of(t: Task) -> Result<protein::Task> {
 impl Profile {
     fn check(&self, root: &Path, task: protein::Task, workers: Option<u32>) -> Result<()> {
         ensure!(
-            matches!(self.version, 2 | 3)
+            (matches!(self.version, 2 | 3)
+                || (self.version == 4 && matches!(task, protein::Task::Tblastx)))
                 && self.task == task.name()
                 && self.threads > 0
                 && workers.is_none_or(|n| self.threads == n)
@@ -206,7 +207,11 @@ impl Profile {
                 records,
             })
         };
-        if self.version < 3 || self.gp_version != concat!("gpublast ", env!("CARGO_PKG_VERSION")) {
+        // Earlier tblastx measurements did not include the cost of resolving strand ties.
+        if self.version < 3
+            || (self.version == 3 && matches!(task, protein::Task::Tblastx))
+            || self.gp_version != concat!("gpublast ", env!("CARGO_PKG_VERSION"))
+        {
             return native(plan, "gpu_settings_recalibrate", None);
         }
         if self.decisions.iter().all(|d| d.engine == "native") {
@@ -354,15 +359,11 @@ fn cuda(
     path: &Path,
     records: &[fasta::FastaRecord],
 ) -> Result<Option<&'static str>> {
-    let Some(ctx) = gpublast::cuda::warm_up(0, None) else {
+    // A hidden GPU or a missing driver can be ruled out without reading subjects.gp.
+    if std::env::var("CUDA_VISIBLE_DEVICES").is_ok_and(|s| matches!(s.trim(), "" | "-1"))
+        || gpublast::cuda::check_runtime().is_err()
+    {
         return Ok(Some("cuda_unavailable"));
-    };
-    let (Ok((free, total)), Ok(name)) = (ctx.mem_get_info(), ctx.name()) else {
-        return Ok(Some("cuda_unavailable"));
-    };
-    plan["free_bytes"] = free.into();
-    if let Some(reason) = device_fallback(plan, &name, free as u64, total as u64) {
-        return Ok(Some(reason));
     }
     match protein::for_routing(
         &a.query,
@@ -371,8 +372,26 @@ fn cuda(
         p.threads,
         task,
         records,
+        |ctx| {
+            // The search initializes the context while reading the database.
+            // Check that same context on this thread before allocating device buffers.
+            if ctx.bind_to_thread().is_err() {
+                return Some("cuda_unavailable");
+            }
+            let (Ok((free, total)), Ok(name)) = (ctx.mem_get_info(), ctx.name()) else {
+                return Some("cuda_unavailable");
+            };
+            plan["free_bytes"] = free.into();
+            device_fallback(plan, &name, free as u64, total as u64)
+        },
     ) {
-        Ok(()) => Ok(None),
+        Ok(protein::Outcome::Complete { deferred }) => {
+            if matches!(task, protein::Task::Tblastx) {
+                plan["deferred_strand_ties"] = deferred.into();
+            }
+            Ok(None)
+        }
+        Ok(protein::Outcome::Fallback(reason)) => Ok(Some(reason)),
         Err(e) if e.downcast_ref::<protein::PairLimit>().is_some() => Ok(Some("pair_limit")),
         Err(e) => {
             if let Some(reason) = cuda_driver_fallback(&e) {
@@ -470,8 +489,8 @@ fn reduce(input: &Path, output: &Path, gpu: bool) -> Result<usize> {
     write_hits(output, &read_hits(input, gpu)?)
 }
 
-// An exact triplet is not necessary for a strong protein alignment. Check all
-// CUDA misses together, paying for at most one additional native invocation.
+// CUDA omits unresolved tblastx strand ties. Check those queries together with
+// all misses, paying for at most one additional native invocation.
 fn rescue_misses(
     queries: &[fasta::FastaRecord],
     hits: &mut BTreeMap<String, Hit>,
@@ -572,6 +591,15 @@ pub(super) fn run(a: &Args, root: &Path, start: Instant) -> Result<()> {
                 |fa, tsv| native(fa, root, task, p.threads, tsv),
             )?;
             plan["native_rechecks"] = checked.into();
+            if matches!(task, protein::Task::Tblastx) {
+                let ties = plan["deferred_strand_ties"]
+                    .as_u64()
+                    .context("missing tblastx tie count")?;
+                plan["cuda_misses"] = (checked as u64)
+                    .checked_sub(ties)
+                    .context("invalid tblastx tie count")?
+                    .into();
+            }
             plan["native_recovered"] = (hits.len() - gpu_hits).into();
             plan["native_recovered_rows"] = json!(recovered_rows(&hits));
             write_hits(output, &hits)?
@@ -694,7 +722,7 @@ mod tests {
     fn protein_ranges_include_length_and_preserve_native_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let mut files = BTreeMap::new();
-        for name in ["native.pin", "subjects.gp"] {
+        for name in ["native.pin", "native.nin", "subjects.gp"] {
             let file = dir.path().join(name);
             fs::write(&file, b"test").unwrap();
             let modified = fs::metadata(&file).unwrap().modified().unwrap();
@@ -752,6 +780,19 @@ mod tests {
         p.version = 2;
         assert!(!p.select(&q, task, &mut plan).unwrap().use_gpu);
         assert_eq!(plan["reason"], "gpu_settings_recalibrate");
+        p.version = 3;
+        let translated = protein::Task::Tblastx;
+        p.task = translated.name().into();
+        fs::write(&q, b">a\nACGT\n>b\nACGTAC\n").unwrap();
+        p.check(dir.path(), translated, None).unwrap();
+        assert!(!p.select(&q, translated, &mut plan).unwrap().use_gpu);
+        assert_eq!(plan["reason"], "gpu_settings_recalibrate");
+        p.version = 4;
+        p.check(dir.path(), translated, None).unwrap();
+        let selected = p.select(&q, translated, &mut plan).unwrap();
+        assert_eq!(selected.use_gpu, cfg!(feature = "cuda"));
+        assert!(selected.records.is_some());
+        p.task = task.name().into();
         p.version = 3;
         // The same length limits allow very different mixes of long and short queries.
         for input in [

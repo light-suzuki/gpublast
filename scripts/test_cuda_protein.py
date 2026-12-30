@@ -122,6 +122,27 @@ def exercise(run, task, queries, subjects, *, check_estimates=True):
     print(task, len(seen), "scores, frames, spans, CIGARs and statistics passed", flush=True)
 
 
+def check_tblastx_strand_ties(run):
+    # The palindrome encodes 24 W in both +1 and -1. Only -1 does so in the control.
+    target = "TGG" * 24
+    reverse = str(Seq(target).reverse_complement())
+    write(run.root / "q.fa.gz", {"tied": target + reverse, "unique": reverse, "miss": "N" * 72})
+    write(run.root / "s.fa.gz", {"ref": target})
+    args = ["tblastx", "-q", "q.fa.gz", "-d", "s.fa.gz", "--fast", "--ungapped-cutoff", "38",
+            "-N", "1", "--min-score", "1", "-e", "1e-5", "--outfmt", "json"]
+    tied, unique = json.loads(run(*args, "--stats", "direct.json"))
+    minus, _ = json.loads(run(*args, "--strand", "minus"))
+    for row, name, frame in [(tied, "tied", 1), (minus, "tied", -1), (unique, "unique", -1)]:
+        assert (row["qseqid"], row["sseqid"], row["qframe"], row["sframe"], row["score"]) == (
+            name, "ref", frame, 1, 24 * MATRIX["W", "W"]), row
+    direct = json.loads((run.root / "direct.json").read_bytes())
+    assert direct["emitted_hits"] == 2 and "deferred_strand_ties" not in direct
+    deferred = run(*args, "--internal-defer-strand-ties", "--stats", "deferred.json")
+    assert json.loads(deferred) == [unique]
+    stats = json.loads((run.root / "deferred.json").read_bytes())
+    assert (stats["query_records"], stats["emitted_hits"], stats["deferred_strand_ties"]) == (3, 1, 1)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--binary", type=Path, required=True)
@@ -155,6 +176,7 @@ def main():
         exercise(run, "tblastx", {"q": nuc["pos3r"], "r": dnaseq}, nuc)
         run("tblastx", "-q", "q.fa.gz", "-d", "s.fa.gz", "-e", "nan", fail=True)
         run("blastp", "-q", "q.fa.gz", "-d", "s.fa.gz", "--strand", "plus", fail=True)
+        check_tblastx_strand_ties(run)
         write(root / "q.fa.gz", {"q": target})
         write(root / "s.fa.gz", {"b": target, "a": target, "c": target[:40]})
         basic = ["blastp", "-q", "q.fa.gz", "-d", "s.fa.gz"]

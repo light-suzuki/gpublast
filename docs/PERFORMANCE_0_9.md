@@ -25,7 +25,8 @@ committing the PAF.
 
 For proteins, CUDA scores frame pairs with affine-gap Smith–Waterman.
 An optional word filter reduces the number of pairs. `--best-hit` measures
-that filter with a BLAST+ recheck of queries that yielded no GPU hit.
+that filter with one BLAST+ batch for queries without a GPU hit and,
+in `tblastx`, conflicting strand directions tied for the winning subject.
 A direct `--fast` search omits that second step. Both paths can miss a
 better subject when a weaker one passes the filter.
 
@@ -206,7 +207,65 @@ whether the CUDA output contained the same query and subject at any score.
 Neither measure checks identical endpoints or matching E-values.
 The lower overlap on tblastx warrants particular caution. Use a native
 route for BLAST+ semantics. The separate `--best-hit` benchmark checks a
-single top subject and strand after rechecking CUDA misses.
+single top subject and strand after the [BLAST+ recheck](PROTEIN.md).
+
+### Strand conflicts in translated top-hit searches
+
+In a translated search, two frame pairs can have the same raw score
+against the winning subject and disagree on the orientation of the query
+or subject. The direct CUDA search chooses a frame pair deterministically.
+For `route --task tblastx --best-hit`, alpha.3 rechecks these queries with
+BLAST+ in the same batch as queries without a CUDA hit. The timer includes
+the extra BLAST+ invocation.
+
+The following test uses **all 48,321 CDS records**, including the source
+transcripts. It measures agreement on top hits when a close match is
+available. The source-excluded comparison above addresses a different
+question. The calibration input has 160 records (159 distinct sequences).
+Three additional batches each contain 160 queries from genes excluded
+from the calibration input. Recurring 180-residue query peptides are
+excluded as well. The additional batches use independent sampling from
+the same reference with seed 30183.
+
+```sh
+export BLAST_USAGE_REPORT=false
+python3 scripts/genome_eval/protein_case.py --data plant --out panels \
+  --binary ./gpublast --counts 160 --prepare-only --validation-panels
+./gpublast bench --task tblastx -r plant/Arabidopsis_thaliana.TAIR10.cds.all.fa.gz \
+  -q panels/query-160.cds -t 24 -o measured
+./gpublast route --task tblastx --best-hit --bundle measured \
+  -q panels/test-1.cds -o first.tsv
+```
+
+Run with `test-2.cds` and `test-3.cds` and distinct output names for the
+two remaining batches. `panels/validation.json` identifies their source
+transcripts. Use the complete release FASTA above for the benchmark.
+The `subjects.cds` file from the panel generator is shuffled.
+
+For each row, `bench` compared three fresh processes per search engine
+on each calibration input. The independent times are medians over the
+three separate 160-query batches, with process startup, index loading,
+GPU transfer when selected, and file output. The routed times also
+include planning. Both runs used an RTX 5060 Ti and 24 CPU
+threads. Tool versions differ between the two environments.
+
+| Host and BLAST+ | Calibration BLAST+ | Calibration CUDA with rechecks | Independent BLAST+ | Independent route | Independent speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows, 2.16.0+ | 5.904 s | 4.239 s | 5.845 s | 4.150 s | 1.41× |
+| WSL2 Ubuntu, 2.12.0+ | 7.292 s | 4.271 s | 7.313 s | 4.535 s | 1.61× |
+
+Both builds deferred two strand conflicts on the original 160-query
+batch and three across the independent batches. All 480 independent
+queries matched the top BLAST+ subject, strand directions, endpoints
+and raw score in their respective environments. The BLAST+ comparison
+used `-seg no -sum_stats false -max_hsps 1 -max_target_seqs 50 -evalue 1e-5`
+with the same top-hit reduction used for routing. Hiding the CUDA device
+selected BLAST+ and preserved the original panel's top hits.
+
+These results apply to the top subject among the returned hits. They do
+not establish equal E-values, bit scores, secondary hits or sensitivity
+to remote homologs. The filter can discard a better subject. A tie on two
+different subjects does not trigger the strand conflict check.
 
 ### Candidate filter
 

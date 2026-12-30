@@ -47,7 +47,7 @@ Run these examples from the extracted directory with `.\gpublast.exe` in PowerSh
 | `map` (default) | BLAST+ blastn or megablast, minimap2 sr or map-ont, CUDA word 11, 15 or 28 | BLAST outfmt 6, minimap2 PAF, or GPUBLAST 14-column TSV |
 | `blastn`, `megablast` | the requested BLAST+ task or CUDA word 11 or 28 respectively | BLAST outfmt 6 or GPUBLAST TSV |
 | `blastn-short`, `blastx`, `blastp`, `tblastn`, `tblastx` | the corresponding BLAST+ task | BLAST outfmt 6 |
-| `blastx`, `blastp`, `tblastn`, `tblastx` with `--best-hit` | native or CUDA with a native check of misses, calibrated for that task | [one best subject per query with a hit](PROTEIN.md) |
+| `blastx`, `blastp`, `tblastn`, `tblastx` with `--best-hit` | BLAST+ or CUDA with one BLAST+ batch for misses and unresolved `tblastx` strand ties | [one best subject per query with a hit](PROTEIN.md) |
 
 Placement accepts FASTA or FASTQ, including concatenated gzip streams.
 Every read is independent. The minimap2 arguments include `--frag=no`

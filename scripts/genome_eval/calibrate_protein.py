@@ -191,9 +191,12 @@ def indexes(root, dna):
 
 def arguments(task, executable, query, threads, stats=None):
     if stats is not None:
-        return [executable, task, "-d", "subjects.gp", "-q", query, "-e", "1e-5",
-                "-N", "1", "--min-score", "1", "-t", str(threads), "--fast",
-                "--ungapped-cutoff", "38", "--stats", stats]
+        cmd = [executable, task, "-d", "subjects.gp", "-q", query, "-e", "1e-5",
+               "-N", "1", "--min-score", "1", "-t", str(threads), "--fast",
+               "--ungapped-cutoff", "38", "--stats", stats]
+        if task == "tblastx":
+            cmd.append("--internal-defer-strand-ties")
+        return cmd
     cmd = [executable, "-db", "native", "-query", query, "-num_threads", str(threads),
            "-evalue", "1e-5", "-seg", "no", "-max_target_seqs", "50", "-max_hsps", "1",
            "-outfmt", "6 std score"]
@@ -241,7 +244,12 @@ def gpu_buffers(path, task, version, nq, ns, rows):
     if (type(peak) is not int or peak < 1
             or any(type(stats.get(k)) is not type(v) or stats[k] != v for k, v in expected.items())):
         raise ValueError(f"inconsistent CUDA statistics in {path.name}")
-    return peak, subject_bytes
+    deferred = 0
+    if task == "tblastx":
+        deferred = stats.get("deferred_strand_ties")
+        if type(deferred) is not int or not 0 <= deferred <= nq - rows:
+            raise ValueError(f"invalid CUDA deferred strand tie count in {path.name}")
+    return peak, subject_bytes, deferred
 
 
 def run_timed(cmd, root, dest):
@@ -282,7 +290,7 @@ def write_panel(path, panel):
 
 
 def rescue_missing(a, tool, threads, run, panel, subjects, hits):
-    """Run the same native search once on all missing queries, preserving input order."""
+    """Check misses and withheld tblastx strand ties in a single native search, in input order."""
     if len(hits) == len(panel):
         return None
     start = time.perf_counter_ns()
@@ -330,15 +338,18 @@ def measure(a, tool, subjects, profile, log, label, panel):
             memory = 0
             rescue = None
             if cuda:
-                memory, subject_bytes = gpu_buffers(a.bundle / stats, a.task, profile["gp_version"],
-                                                    len(queries), len(subjects), rows)
+                memory, subject_bytes, deferred = gpu_buffers(
+                    a.bundle / stats, a.task, profile["gp_version"], len(queries), len(subjects), rows)
                 if profile["hardware"].setdefault("subject_bytes", subject_bytes) != subject_bytes:
                     raise ValueError(f"CUDA subject_bytes changed in {stats}")
                 peak = max(peak, memory)
-                if winners.setdefault("cuda_raw", hits.copy()) != hits:
+                if (winners.setdefault("cuda_raw", hits.copy()) != hits
+                        or winners.setdefault("deferred", deferred) != deferred):
                     stable = False
                 rescue = rescue_missing(a, tool, profile["threads"], run, panel, subjects, hits)
                 if rescue:
+                    if a.task == "tblastx":
+                        rescue.update(deferred_strand_ties=deferred, cuda_misses=rescue["queries"] - deferred)
                     rescues.append(dict(trial=i, **rescue))
             if winners.setdefault(engine, hits) != hits:
                 stable = False
@@ -433,7 +444,8 @@ def prepare(a):
         raise ValueError("reference FASTA changed during database construction")
     files = indexes(a.bundle, dna)
     threads = choose_threads(a, tools[a.task], train)
-    profile = dict(version=3, task=a.task, reference_sha256=source, gp_version=versions["gpublast"],
+    profile = dict(version=4 if a.task == "tblastx" else 3, task=a.task,
+                   reference_sha256=source, gp_version=versions["gpublast"],
                    blast_version=versions[a.task], threads=threads["selected"], blast_usage_report=reporting,
                    hardware=gpu, files=files, decisions=[])
     summary = dict(grid=a.grid, task=a.task, reference_sha256=source, query_sha256=original,
@@ -475,6 +487,9 @@ def prepare(a):
     summary.update(rescue_trials=len(rescues), rescue_queries=sum(r["queries"] for r in rescues),
                    rescued_positives=sum(r["positives"] for r in rescues),
                    search_processes=summary["search_trials"] + len(rescues))
+    if a.task == "tblastx":
+        summary.update(deferred_strand_ties=sum(r["deferred_strand_ties"] for r in rescues),
+                       cuda_misses=sum(r["cuda_misses"] for r in rescues))
     if indexes(a.bundle, dna) != files:
         raise ValueError("database files changed during calibration")
     # A usable bundle has both files. Keep the completion marker last.
