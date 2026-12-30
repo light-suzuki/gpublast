@@ -22,14 +22,11 @@ def load(path, fmt):
             if not line.strip() or line.startswith("qseqid") or line.startswith("#"):
                 continue
             x = line.rstrip("\n").split("\t")
-            if fmt == "gpublast":
-                q, s, pid, ln = x[0], x[1], float(x[2]), int(x[3])
-                qs, qe, ss, se, score = int(x[6]), int(x[7]), int(x[8]), int(x[9]), float(x[11])
-            else:
-                q, s, pid, ln = x[0], x[1], float(x[2]), int(x[3])
-                qs, qe, ss, se, score = int(x[6]), int(x[7]), int(x[8]), int(x[9]), float(x[11])
-            strand = "+" if ss <= se else "-"
-            hits[q].append((score, s, min(ss, se), max(ss, se), strand, qs, qe, pid))
+            q, s, pid = x[0], x[1], float(x[2])
+            qs, qe, ss, se = map(int, x[6:10])
+            strand = x[10] if fmt == "gpublast" else ("+" if (qs <= qe) == (ss <= se) else "-")
+            hits[q].append((float(x[11]), s, min(ss, se), max(ss, se), strand,
+                            min(qs, qe), max(qs, qe), pid))
     return hits
 
 def correct(h, t):

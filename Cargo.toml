@@ -1,9 +1,9 @@
 [package]
 name = "gpublast"
-version = "0.8.0-alpha.1"
+version = "0.9.0-alpha.1"
 edition = "2021"
 rust-version = "1.88"
-description = "GPU-first nucleotide sequence search engine"
+description = "CUDA nucleotide mapping, protein alignment and translated sequence search"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/light-suzuki/gpublast"
@@ -23,6 +23,14 @@ tempfile = "3.10"
 rayon = "1.10"
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["driver", "nvrtc", "std", "dynamic-loading", "cuda-12080"] }
 
+# Distribution builds optionally use the same compiler once at build time.
+[build-dependencies]
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["nvrtc", "std", "dynamic-loading", "cuda-12080"] }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[[example]]
+name = "evalue_bench"
+required-features = ["cuda"]

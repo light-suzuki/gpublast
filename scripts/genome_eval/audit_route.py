@@ -1,30 +1,36 @@
-"""Check a frozen map profile on a third panel, without updating any decisions."""
+"""Check a frozen genome profile on a third panel, without updating decisions."""
 import argparse
 import json
 import subprocess
 from pathlib import Path
 
+from calibrate_route import coverage, eligible
 from origin_metrics import score
-from route_benchmark import LENGTHS, arguments, digest, generate, versions_of
+from route_benchmark import EXTENDED_LENGTHS, QUICK_LENGTHS, arguments, blast_usage_report, digest, generate, versions_of
 
 
 def audit(a):
     profile = a.profile or a.bundle / "profile.json"
     info = json.loads(profile.read_text())
     a.threads = info["threads"]
-    a.purpose = "map"
-    if (info["task"] != "map" or digest(a.reference) != info["reference_sha256"]
+    task = info["task"]
+    a.purpose = "map" if task == "map" else "local"
+    controls = ("blastn", "megablast", "sr", "map-ont") if task == "map" else (task,)
+    if (task not in ("map", "blastn", "megablast") or info.get("version") != 2
+            or digest(a.reference) != info["reference_sha256"]
+            or info.get("blast_usage_report") != blast_usage_report()
             or versions_of(a) != [info["gp_version"], *info["versions"][1:]]):
-        raise ValueError("a matching map profile, FASTA and executable versions are required")
+        raise ValueError("a matching v2 genome profile, FASTA, BLAST_USAGE_REPORT and versions are required")
     if a.seed in (741, 992):
         raise ValueError("select a different seed from training and validation")
     a.out.mkdir(parents=True)
     with (a.out / "audit.jsonl").open("x", encoding="utf-8") as log:
-        for length, count in LENGTHS.items():
+        for length in sorted({row["length"] for row in info["decisions"]}):
+            count = (QUICK_LENGTHS if info.get("exact_only") else EXTENDED_LENGTHS)[length]
             query, truth = generate(a.reference, a.out / str(length), count, length, a.seed)
             dest = a.out / f"{length}-routed.tsv"
             plan = json.loads(subprocess.check_output(
-                [a.binary, "route", "--bundle", a.bundle, "--profile", profile,
+                [a.binary, "route", "--task", task, "--bundle", a.bundle, "--profile", profile,
                  "--query", query, "--out", dest, "--blastn", a.blastn,
                  "--minimap2", a.minimap2], timeout=600))
             if not plan["executed"]:
@@ -33,7 +39,7 @@ def audit(a):
             if fmt == "gp" and plan.get("backend") != "cuda":
                 raise ValueError("unexpected GPU backend")
             metrics = {"routed": score(dest, fmt, truth)}
-            for engine in ("blastn", "megablast", "sr", "map-ont"):
+            for engine in controls:
                 fmt, cmd = arguments(a, engine, query)
                 path = a.out / f"{length}-{engine}.tsv"
                 with path.open("xb") as output:
@@ -41,10 +47,15 @@ def audit(a):
                 if plan["engine"] == engine and digest(path) != digest(dest):
                     raise ValueError("native and routed output differ")
                 metrics[engine] = score(path, fmt, truth)
-            record = dict(length=length, seed=a.seed, profile_sha256=digest(profile),
+            if task != "map" and plan["format"] == "gpublast-tsv":
+                metrics["routed"].update(coverage(a.out / f"{length}-{task}.tsv", dest))
+            passed = "routed" in eligible(metrics, controls)
+            record = dict(task=task, length=length, seed=a.seed, passed=passed, profile_sha256=digest(profile),
                           query_sha256=digest(query), decision=plan, metrics=metrics)
             print(json.dumps(record), file=log, flush=True)
-            print(length, plan["engine"], {k: m["best"] for k, m in metrics.items()}, flush=True)
+            print(task, length, plan["engine"], "pass" if passed else "review",
+                  {k: m["best"] for k, m in metrics.items()},
+                  "strong_missing", metrics["routed"].get("strong_missing", "-"), flush=True)
 
 
 if __name__ == "__main__":

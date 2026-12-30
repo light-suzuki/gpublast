@@ -4,6 +4,8 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[path = "protein_route.rs"]
+mod protein_route;
 use std::{
     collections::BTreeMap,
     fs,
@@ -30,7 +32,7 @@ enum Task {
 pub(super) struct Args {
     #[arg(long, value_enum, default_value = "map")]
     task: Task,
-    /// Matched indexes from scripts/genome_eval/route_benchmark.py.
+    /// Matched indexes created by gpublast bench.
     #[arg(long)]
     bundle: Option<PathBuf>,
     /// External BLAST+ database. Selects native mode.
@@ -39,12 +41,19 @@ pub(super) struct Args {
     /// Bypass classification and use the named BLAST+ task directly.
     #[arg(long)]
     native: bool,
+    /// Run minimap2 directly on independent reads with this bundle's index.
+    #[arg(short='x', long, value_enum, requires="bundle", conflicts_with_all=["profile","best_hit","native","blast_db"])]
+    preset: Option<Preset>,
+    /// Use a protein calibration bundle to report one best subject per query.
+    #[arg(long, requires="bundle", conflicts_with_all = ["native","profile","blast_db"])]
+    best_hit: bool,
+    /// Query FASTA. Placement also accepts single-read FASTQ. Gzip is detected by content.
     #[arg(long, short)]
     query: PathBuf,
     /// Measured placement decisions. Defaults to BUNDLE/profile.json for map.
     #[arg(long)]
     profile: Option<PathBuf>,
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(short,long, value_parser = clap::value_parser!(u32).range(1..))]
     threads: Option<u32>,
     /// Without this option only the JSON plan is printed. Never overwrites.
     #[arg(long, short)]
@@ -53,6 +62,12 @@ pub(super) struct Args {
     blastn: PathBuf,
     #[arg(long, default_value = "minimap2")]
     minimap2: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Preset {
+    Sr,
+    MapOnt,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -65,6 +80,7 @@ struct Index {
 #[derive(Deserialize)]
 struct Bundle {
     versions: Vec<String>,
+    grid: Option<String>,
     reference_sha256: String,
     files: BTreeMap<PathBuf, Index>,
 }
@@ -107,6 +123,7 @@ impl Bundle {
 #[serde(rename_all = "kebab-case")]
 enum Engine {
     Gp11,
+    Gp15,
     Gp28,
     Blastn,
     Megablast,
@@ -114,20 +131,48 @@ enum Engine {
     MapOnt,
 }
 
+impl Engine {
+    fn word_size(self) -> Option<usize> {
+        match self {
+            Self::Gp11 => Some(11),
+            Self::Gp15 => Some(15),
+            Self::Gp28 => Some(28),
+            Self::Blastn | Self::Megablast | Self::Sr | Self::MapOnt => None,
+        }
+    }
+
+    fn is_cuda(self) -> bool {
+        self.word_size().is_some()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Route {
+    External(Option<Engine>),
+    Cuda {
+        engine: Engine,
+        fallback: Option<Engine>,
+    },
+}
+
 #[derive(Deserialize)]
 struct Row {
     length: usize,
     count: usize,
+    min_length: Option<usize>,
+    max_length: Option<usize>,
     engine: Option<Engine>,
     #[serde(default)]
     required_bytes: u64,
     #[serde(default)]
     advantage_ms: Option<f64>,
+    fallback_engine: Option<Engine>,
 }
 
 #[derive(Deserialize)]
 struct Profile {
     task: String,
+    grid: Option<String>,
     versions: Vec<String>,
     indexes: BTreeMap<PathBuf, Index>,
     version: u32,
@@ -136,25 +181,35 @@ struct Profile {
     gp_backend: String,
     hardware: Value,
     gp_version: String,
+    blast_usage_report: Option<String>,
+    gapped_flank: Option<usize>,
+    #[serde(default)]
+    exact_only: bool,
     decisions: Vec<Row>,
 }
 
 impl Profile {
-    fn select(
-        &self,
-        reference: &str,
-        threads: u32,
-        count: usize,
-        min: usize,
-        max: usize,
-    ) -> Result<Option<Engine>> {
+    fn check(&self, reference: &str, threads: u32) -> Result<()> {
         ensure!(
-            self.version == 1 && self.reference_sha256 == reference && threads == self.threads,
+            matches!(self.version, 1 | 2)
+                && self.reference_sha256 == reference
+                && threads == self.threads,
             "profile version, reference or thread count mismatch"
         );
-        Ok(self.nearest(count, min, max).and_then(|row| row.engine))
+        Ok(())
     }
     fn nearest(&self, count: usize, min: usize, max: usize) -> Option<&Row> {
+        if self.exact_only {
+            return self.decisions.iter().find(|row| {
+                row.count == count
+                    && count > 0
+                    && min <= max
+                    && row.min_length.is_some_and(|v| v > 0 && v <= min)
+                    && row.max_length.is_some_and(|v| max <= v)
+                    && min.abs_diff(row.length) <= row.length / 10
+                    && max.abs_diff(row.length) <= row.length / 10
+            });
+        }
         // Do not infer the accuracy of a mixed or untested length class from its mean.
         let candidates = || {
             self.decisions.iter().filter(|row| {
@@ -169,6 +224,43 @@ impl Profile {
         }
         candidates().min_by_key(|r| r.count.abs_diff(count))
     }
+}
+
+fn reporting_matches(saved: Option<&str>, current: Option<&str>) -> bool {
+    match current {
+        None => saved == Some("unset"),
+        Some(value) => {
+            let lower = value.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "false" | "true" | "0" | "1" | "no" | "yes" | "off" | "on"
+            ) && saved == Some(lower.as_str())
+        }
+    }
+}
+
+fn hardware_refresh(root: &Path) -> Option<Value> {
+    // An interrupted optional measurement must take the same path as a failed
+    // probe. Absence of a report, in contrast, uses the saved calibration.
+    read_hardware_refresh(root).unwrap_or(Some(Value::Null))
+}
+
+fn read_hardware_refresh(root: &Path) -> Result<Option<Value>> {
+    let refresh = root.join("current-hardware.json");
+    if !refresh.try_exists()? {
+        return Ok(None);
+    }
+    let bytes = fs::read(refresh)?;
+    // Windows PowerShell 5.1 can write UTF-8 with a BOM or redirect to UTF-16LE.
+    let report = if let Some(wide) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let (pairs, tail) = wide.as_chunks::<2>();
+        ensure!(tail.is_empty(), "truncated UTF-16 hardware report");
+        let words: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+        serde_json::from_str(&String::from_utf16(&words)?)?
+    } else {
+        serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?
+    };
+    Ok(Some(report))
 }
 
 // Both costs are already in elapsed times. Charge only an increase since calibration.
@@ -210,7 +302,13 @@ fn allowed(task: Task, engine: Engine) -> bool {
     }
 }
 
-fn classify(a: &Args, root: &Path, workers: &mut u32, plan: &mut Value) -> Result<Option<Engine>> {
+fn classify(
+    a: &Args,
+    root: &Path,
+    workers: &mut u32,
+    plan: &mut Value,
+    queries: &mut Vec<fasta::FastaRecord>,
+) -> Result<Route> {
     let bundle: Bundle = serde_json::from_slice(&fs::read(root.join("bundle.json"))?)?;
     bundle.check(root)?;
     let default_name = match a.task {
@@ -225,7 +323,7 @@ fn classify(a: &Args, root: &Path, workers: &mut u32, plan: &mut Value) -> Resul
         &fs::read(path).with_context(|| format!("missing calibration: {}", path.display()))?,
     )?;
     ensure!(
-        profile.threads > 0 && profile.gp_backend == "cuda",
+        profile.threads > 0 && profile.gp_backend == "cuda" && profile.versions.len() == 3,
         "invalid CUDA profile"
     );
     let task = if a.task == Task::Map {
@@ -240,99 +338,183 @@ fn classify(a: &Args, root: &Path, workers: &mut u32, plan: &mut Value) -> Resul
         "task, versions or index bundle differs from calibration"
     );
     *workers = a.threads.unwrap_or(profile.threads);
-    ensure!(
-        profile.version == 1
-            && profile.reference_sha256 == bundle.reference_sha256
-            && profile.threads == *workers,
-        "incompatible calibration version, database or thread count"
-    );
+    profile.check(&bundle.reference_sha256, *workers)?;
+    if profile.version == 2 {
+        ensure!(
+            profile.grid == bundle.grid
+                && matches!(
+                    profile.grid.as_deref(),
+                    Some("quick" | "full" | "extended") | None
+                )
+                && (profile.grid.as_deref() == Some("quick")) == profile.exact_only,
+            "benchmark grid or query bounds differ from calibration"
+        );
+        let reporting = std::env::var_os("BLAST_USAGE_REPORT");
+        let current = reporting.as_ref().map(|v| v.to_string_lossy());
+        ensure!(
+            reporting_matches(profile.blast_usage_report.as_deref(), current.as_deref()),
+            "BLAST_USAGE_REPORT differs from calibration; restore the measured value or recalibrate"
+        );
+    }
+    let mut calibration_versions = profile.versions.clone();
+    calibration_versions[0].clone_from(&profile.gp_version);
+    *plan = json!({"reference_sha256": bundle.reference_sha256,
+        "profile_version": profile.version, "index_versions": bundle.versions, "exact_only":profile.exact_only,
+        "calibration_versions": calibration_versions, "gp_version": profile.gp_version});
     let fallback = if a.task == Task::Megablast {
         Engine::Megablast
     } else {
         Engine::Blastn
     };
+    let fastq = if a.task == Task::Map {
+        crate::mapping::input::fastq_input(&a.query)?
+    } else {
+        None
+    };
+    if fastq.is_some() {
+        plan["input_format"] = "fastq".into();
+    }
     if !profile.decisions.is_empty() && profile.decisions.iter().all(|d| d.engine == Some(fallback))
     {
-        *plan = json!({"reason":"constant", "reference_sha256": bundle.reference_sha256,
-            "calibration_versions": profile.versions});
-        return Ok(Some(fallback));
+        plan["reason"] = "constant".into();
+        return Ok(Route::External(Some(fallback)));
     }
-    let (mut count, mut min, mut max) = (0, usize::MAX, 0);
-    fasta::for_each_record(&a.query, |record| {
-        count += 1;
-        min = min.min(record.sequence.len());
-        max = max.max(record.sequence.len());
-        Ok(())
-    })?;
-    let choice = profile.select(&bundle.reference_sha256, *workers, count, min, max)?;
-    if let Some(engine) = choice {
-        ensure!(
-            allowed(a.task, engine),
-            "profile engine does not serve this task"
-        );
-    }
-    *plan = json!({"queries": count, "min_length": min, "max_length": max,
-        "reference_sha256": bundle.reference_sha256, "calibration_versions": profile.versions,
-        "reason": if choice.is_some() { "calibrated" } else { "outside_calibration" }});
-    if matches!(choice, Some(Engine::Gp11 | Engine::Gp28)) {
-        ensure!(
-            profile.gp_version == concat!("gpublast ", env!("CARGO_PKG_VERSION")),
-            "GPUBLAST version changed; recalibrate"
-        );
-        plan["required_bytes"] = profile
-            .decisions
-            .iter()
-            .filter(|row| row.engine == choice)
-            .map(|row| row.required_bytes)
-            .max()
-            .context("missing memory measurement")?
-            .into();
-        ensure!(
-            plan["required_bytes"].as_u64().unwrap_or(0) > 0,
-            "no VRAM budget recorded"
-        );
-        for key in ["total_bytes", "h2d_gbps", "db_read_ms"] {
-            plan[key] = profile.hardware[key].clone();
-        }
-        plan["gpu_name"] = profile.hardware["name"].clone();
-        let refresh = root.join("current-hardware.json");
-        if refresh.try_exists()? {
-            let current: Value = serde_json::from_slice(&fs::read(refresh)?)?;
-            if current["status"] != "ok" {
-                plan["reason"] = "hardware_probe_failed".into();
-                return Ok(None);
+    let longest = profile
+        .decisions
+        .iter()
+        .map(|r| {
+            let upper = r.length.saturating_add(r.length / 10);
+            if profile.exact_only {
+                upper.min(r.max_length.unwrap_or(0))
+            } else {
+                upper
             }
-            let bytes = ["gp/sequences.2bit", "gp/ambiguity.bitset"]
-                .iter()
-                .map(|key| {
-                    bundle
-                        .files
-                        .get(Path::new(key))
-                        .map(|v| v.size)
-                        .context("missing packed DB")
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let penalty = io_penalty(
-                &profile.hardware,
-                &current,
-                bytes[0].saturating_add(bytes[1]),
-            )?;
-            plan["estimated_extra_io_ms"] = penalty.into();
-            if profile
-                .nearest(count, min, max)
-                .and_then(|r| r.advantage_ms)
-                .is_some_and(|ms| penalty > ms)
-            {
-                plan["reason"] = "transfer_cost".into();
-                return Ok(None);
-            }
+        })
+        .max()
+        .unwrap_or(0);
+    let largest = profile.decisions.iter().map(|r| r.count).max().unwrap_or(0);
+    let records = if let Some(source) = fastq {
+        crate::mapping::input::read_bounded(source, largest, longest)?
+    } else {
+        fasta::read_bounded(&a.query, largest, longest)?
+    };
+    let Some(records) = records else {
+        plan["query_scan_complete"] = false.into();
+        plan["reason"] = "outside_calibration".into();
+        return Ok(Route::External(None));
+    };
+    plan["query_scan_complete"] = true.into();
+    let count = records.len();
+    let min = records.iter().map(|r| r.sequence.len()).min().unwrap_or(0);
+    let max = records.iter().map(|r| r.sequence.len()).max().unwrap_or(0);
+    plan["queries"] = count.into();
+    plan["min_length"] = min.into();
+    plan["max_length"] = max.into();
+    let Some(row) = profile.nearest(count, min, max) else {
+        plan["reason"] = "outside_calibration".into();
+        return Ok(Route::External(None));
+    };
+    let Some(engine) = row.engine else {
+        plan["reason"] = "no_validated_engine".into();
+        return Ok(Route::External(None));
+    };
+    ensure!(
+        allowed(a.task, engine),
+        "profile engine does not serve this task"
+    );
+    plan["reason"] = "calibrated".into();
+    if !engine.is_cuda() {
+        return Ok(Route::External(Some(engine)));
+    }
+    plan["calibrated_engine"] = serde_json::to_value(engine)?;
+    if profile.version == 1 {
+        plan["reason"] = "legacy_gpu_recalibrate".into();
+        return Ok(Route::External(None));
+    }
+    let alternative = row.fallback_engine;
+    ensure!(
+        match alternative {
+            Some(other) =>
+                !other.is_cuda()
+                    && allowed(a.task, other)
+                    && row.advantage_ms.is_some_and(|ms| ms > 0.),
+            None => a.task == Task::Map && row.advantage_ms.is_none(),
+        },
+        "invalid measured external alternative or timing advantage; recalibrate"
+    );
+    plan["fallback_engine"] = serde_json::to_value(alternative)?;
+    plan["advantage_ms"] = json!(row.advantage_ms);
+    let external = Route::External(alternative);
+    if profile.gp_version != concat!("gpublast ", env!("CARGO_PKG_VERSION"))
+        || profile.gapped_flank != Some(gpublast::search::Options::default().gapped.flank)
+    {
+        plan["reason"] = "gpu_settings_recalibrate".into();
+        return Ok(external);
+    }
+    ensure!(
+        row.required_bytes > 0
+            && profile.hardware["status"] == "ok"
+            && profile.hardware["name"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            && profile.hardware["free_bytes"].as_u64().is_some_and(|free| {
+                free >= row.required_bytes
+                    && free <= profile.hardware["total_bytes"].as_u64().unwrap_or(0)
+            }),
+        "invalid GPU memory measurement; recalibrate"
+    );
+    plan["required_bytes"] = row.required_bytes.into();
+    plan["gapped_flank"] = json!(profile.gapped_flank);
+    for key in ["total_bytes", "h2d_gbps", "db_read_ms"] {
+        plan[key] = profile.hardware[key].clone();
+    }
+    plan["gpu_name"] = profile.hardware["name"].clone();
+    if let Some(mut current) = hardware_refresh(root) {
+        if current["ready"] == true && current["device"] == 0 {
+            // A doctor report measures transfer only. Keep the calibrated read time.
+            let gpu = &current["gpu"];
+            let rate = gpu["host_to_device_gb_s"].as_f64().filter(|v| *v > 0.);
+            current = json!({"status":if rate.is_some() {"ok"} else {"error"},
+                "name":gpu["name"],"total_bytes":gpu["total_bytes"],
+                "h2d_gbps":rate,"db_read_ms":profile.hardware["db_read_ms"]});
+        }
+        if current["status"] != "ok"
+            || !current["h2d_gbps"].as_f64().is_some_and(|v| v > 0.)
+            || !current["db_read_ms"].as_f64().is_some_and(|v| v >= 0.)
+        {
+            plan["reason"] = "hardware_probe_failed".into();
+            return Ok(external);
+        }
+        if current["name"] != profile.hardware["name"]
+            || current["total_bytes"] != profile.hardware["total_bytes"]
+        {
+            plan["reason"] = "gpu_changed".into();
+            return Ok(external);
+        }
+        let packed = |key: &str| {
+            bundle
+                .files
+                .get(Path::new(key))
+                .map(|v| v.size)
+                .context("missing packed DB")
+        };
+        let bytes = packed("gp/sequences.2bit")?.saturating_add(packed("gp/ambiguity.bitset")?);
+        let penalty = io_penalty(&profile.hardware, &current, bytes)?;
+        plan["estimated_extra_io_ms"] = penalty.into();
+        if row.advantage_ms.is_some_and(|ms| penalty >= ms) {
+            plan["reason"] = "transfer_cost".into();
+            return Ok(external);
         }
     }
-    if matches!(choice, Some(Engine::Gp11 | Engine::Gp28)) && !cfg!(feature = "cuda") {
+    if !cfg!(feature = "cuda") {
         plan["reason"] = "cuda_not_compiled".into();
-        return Ok(None);
+        return Ok(external);
     }
-    Ok(choice)
+    *queries = records;
+    Ok(Route::Cuda {
+        engine,
+        fallback: alternative,
+    })
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -350,12 +532,20 @@ fn device_fallback(plan: &Value, name: &str, free: u64, total: u64) -> Option<&'
 fn try_cuda(
     a: &Args,
     root: &Path,
+    queries: &[fasta::FastaRecord],
     workers: u32,
     word_size: usize,
     out: &Path,
     plan: &mut Value,
 ) -> Result<Option<&'static str>> {
     use gpublast::{cuda, db, search};
+    // Avoid a large database read when CUDA is explicitly hidden or the
+    // driver is absent. Keep context startup concurrent with database I/O.
+    if std::env::var("CUDA_VISIBLE_DEVICES").is_ok_and(|s| matches!(s.trim(), "" | "-1"))
+        || cuda::check_runtime().is_err()
+    {
+        return Ok(Some("cuda_unavailable"));
+    }
     let options = search::Options {
         backend: search::Backend::Cuda,
         mode: search::Mode::Gapped,
@@ -370,7 +560,6 @@ fn try_cuda(
         .build_global()?;
     let warm = search::warm_up(&options, None);
     let database = db::load(&root.join("gp"))?;
-    let queries = fasta::read_all(&a.query)?;
     // The compiler cache and primary context live in this process for both
     // admission and search. No second CUDA process is started just to probe it.
     let Some(ctx) = cuda::warm_up(0, None) else {
@@ -383,9 +572,12 @@ fn try_cuda(
     if let Some(reason) = device_fallback(plan, &name, free as u64, total as u64) {
         return Ok(Some(reason));
     }
-    let result = match search::run_warm(&database, &queries, &options, &warm) {
+    let result = match search::run_warm(&database, queries, &options, &warm) {
         Ok(result) => result,
         Err(e) => {
+            if e.is::<gpublast::seed::SeedLimit>() {
+                return Ok(Some("seed_limit"));
+            }
             let oom = e
                 .downcast_ref::<cudarc::driver::result::DriverError>()
                 .is_some_and(|err| {
@@ -400,11 +592,52 @@ fn try_cuda(
             return Err(e);
         }
     };
-    ensure!(!result.stats.truncated, "incomplete GPUBLAST output");
+    if result.stats.truncated {
+        return Ok(Some("incomplete_gpu_output"));
+    }
+    if result.stats.dp_cpu_fallback != Some(0) {
+        return Ok(Some("cpu_dp_fallback"));
+    }
     crate::write_new(out, |dest| search::write_tsv(dest, &result))?;
     plan["backend"] = "cuda".into();
     plan["executed"] = true.into();
     Ok(None)
+}
+
+fn fastq_to_fasta(path: &Path) -> Result<tempfile::NamedTempFile> {
+    use std::io::{BufWriter, Write};
+    let mut tmp = tempfile::NamedTempFile::new()?;
+    let mut out = BufWriter::new(tmp.as_file_mut());
+    crate::mapping::input::visit(path, |record, qualities| {
+        ensure!(qualities.is_some(), "FASTQ query changed during routing");
+        writeln!(out, ">{}", record.id)?;
+        out.write_all(&record.sequence)?;
+        writeln!(out)?;
+        Ok(())
+    })?;
+    out.flush()?;
+    drop(out);
+    Ok(tmp)
+}
+
+fn gzip_query(path: &Path) -> Result<Option<impl std::io::Read + Send>> {
+    use std::io::{BufRead, BufReader};
+    let mut input = BufReader::new(fs::File::open(path)?);
+    if !input.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+        return Ok(None);
+    }
+    Ok(Some(flate2::read::MultiGzDecoder::new(input)))
+}
+
+fn uncompressed_query(path: &Path) -> Result<Option<tempfile::NamedTempFile>> {
+    use std::io::{self, Write};
+    let Some(mut input) = gzip_query(path)? else {
+        return Ok(None);
+    };
+    let mut tmp = tempfile::NamedTempFile::new()?;
+    io::copy(&mut input, &mut tmp)?;
+    tmp.flush()?;
+    Ok(Some(tmp))
 }
 
 pub(super) fn run(a: Args) -> Result<()> {
@@ -412,6 +645,9 @@ pub(super) fn run(a: Args) -> Result<()> {
     ensure!(a.query.is_file(), "missing query file");
     validate_outputs([&a.out])?;
     let root = a.bundle.as_deref().unwrap_or(Path::new("."));
+    if a.best_hit {
+        return protein_route::run(&a, root, start);
+    }
     ensure!(
         a.bundle.is_some() || a.blast_db.is_some(),
         "provide --bundle or --blast-db"
@@ -435,35 +671,46 @@ pub(super) fn run(a: Args) -> Result<()> {
         .threads
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get() as u32));
     let mut plan = json!({"reason":"native"});
-    let selected = if classify_task {
-        classify(&a, root, &mut workers, &mut plan)?
+    let mut queries = Vec::new();
+    let route = if let Some(preset) = a.preset {
+        ensure!(a.task == Task::Map, "--preset requires --task map");
+        let (engine, index) = match preset {
+            Preset::Sr => (Engine::Sr, "sr.mmi"),
+            Preset::MapOnt => (Engine::MapOnt, "map-ont.mmi"),
+        };
+        ensure!(root.join(index).is_file(), "missing minimap2 index {index}");
+        plan["reason"] = "native_preset".into();
+        Route::External(Some(engine))
+    } else if classify_task {
+        classify(&a, root, &mut workers, &mut plan, &mut queries)?
     } else {
-        None
+        Route::External(None)
     };
     plan["threads"] = workers.into();
     plan["executed"] = false.into();
     plan["planning_us"] = json!(start.elapsed().as_micros());
-    let selected = if let Some(engine @ (Engine::Gp11 | Engine::Gp28)) = selected {
-        plan["format"] = "gpublast-tsv".into();
-        plan["engine"] = serde_json::to_value(engine)?;
-        if a.out.is_none() {
-            println!("{plan}");
-            return Ok(());
-        }
-        #[cfg(feature = "cuda")]
-        if let Some(out) = &a.out {
-            let word = if engine == Engine::Gp11 { 11 } else { 28 };
-            if let Some(reason) = try_cuda(&a, root, workers, word, out, &mut plan)? {
-                plan["reason"] = reason.into();
-            } else {
-                plan["total_ms"] = (start.elapsed().as_secs_f64() * 1000.0).into();
+    let selected = match route {
+        Route::External(engine) => engine,
+        Route::Cuda { engine, fallback } => {
+            plan["format"] = "gpublast-tsv".into();
+            plan["engine"] = serde_json::to_value(engine)?;
+            if a.out.is_none() {
                 println!("{plan}");
                 return Ok(());
             }
+            #[cfg(feature = "cuda")]
+            if let Some(out) = &a.out {
+                let word = engine.word_size().context("invalid CUDA engine")?;
+                if let Some(reason) = try_cuda(&a, root, &queries, workers, word, out, &mut plan)? {
+                    plan["reason"] = reason.into();
+                } else {
+                    plan["total_ms"] = (start.elapsed().as_secs_f64() * 1000.0).into();
+                    println!("{plan}");
+                    return Ok(());
+                }
+            }
+            fallback
         }
-        None
-    } else {
-        selected
     };
     let name = match selected {
         Some(x) => serde_json::to_value(x)?,
@@ -471,6 +718,15 @@ pub(super) fn run(a: Args) -> Result<()> {
     };
     let preset = name.as_str().context("invalid engine name")?;
     let threads = workers.to_string();
+    let decoded = if a.out.is_some() && !matches!(selected, Some(Engine::Sr | Engine::MapOnt)) {
+        if plan["input_format"] == "fastq" {
+            Some(fastq_to_fasta(&a.query)?)
+        } else {
+            uncompressed_query(&a.query)?
+        }
+    } else {
+        None
+    };
     let (mut cmd, format) = match selected {
         Some(Engine::Sr | Engine::MapOnt) => {
             let mut cmd = Command::new(&a.minimap2);
@@ -479,6 +735,7 @@ pub(super) fn run(a: Args) -> Result<()> {
                 &threads,
                 "-x",
                 preset,
+                "--frag=no",
                 "-c",
                 "--secondary=yes",
                 "-N",
@@ -496,10 +753,19 @@ pub(super) fn run(a: Args) -> Result<()> {
                 Command::new(preset)
             };
             let db = a.blast_db.unwrap_or_else(|| root.join("nuc"));
+            // The BLAST+ option itself is a list of (possibly quoted) prefixes.
+            let db = if db.to_string_lossy().contains(char::is_whitespace) {
+                let mut quoted = std::ffi::OsString::from("\"");
+                quoted.push(db);
+                quoted.push("\"");
+                quoted
+            } else {
+                db.into_os_string()
+            };
             cmd.arg("-db")
                 .arg(db)
                 .arg("-query")
-                .arg(&a.query)
+                .arg(decoded.as_ref().map_or(a.query.as_path(), |tmp| tmp.path()))
                 .args(["-num_threads", &threads]);
             if nucleotide {
                 cmd.args(["-task", preset]);
@@ -515,13 +781,43 @@ pub(super) fn run(a: Args) -> Result<()> {
     plan["format"] = format.into();
     if let Some(out) = &a.out {
         let tmp = tempfile::NamedTempFile::new_in(output_parent(out))?;
-        let result = cmd.stdout(tmp.as_file().try_clone()?).output()?;
+        cmd.stdout(tmp.as_file().try_clone()?);
+        let minimap = matches!(selected, Some(Engine::Sr | Engine::MapOnt));
+        // A forced preset skips input classification. minimap2 may report
+        // success on a corrupt gzip stream. Check it concurrently, keeping
+        // the original path so multi-part indexes can reopen it.
+        let compressed = if minimap && plan["query_scan_complete"] != true {
+            gzip_query(&a.query)?
+        } else {
+            None
+        };
+        let result = if let Some(mut reader) = compressed {
+            std::thread::scope(|scope| -> Result<_> {
+                let check = scope.spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
+                let result = cmd.output()?;
+                check
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("gzip validation failed"))?
+                    .context("invalid gzip query")?;
+                Ok(result)
+            })?
+        } else {
+            cmd.output()?
+        };
         let log = String::from_utf8_lossy(&result.stderr);
         ensure!(
             result.status.success(),
             "{preset} failed ({}): {log}",
             result.status
         );
+        if minimap {
+            ensure!(
+                !log.lines().any(|line| line.starts_with("[WARNING]")
+                    && line.contains("failed to parse")
+                    && line.contains("FASTA/FASTQ")),
+                "minimap2 reported an incomplete query: {log}"
+            );
+        }
         eprint!("{log}");
         tmp.persist_noclobber(out).map_err(|e| e.error)?;
         plan["executed"] = true.into();
@@ -534,6 +830,318 @@ pub(super) fn run(a: Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Classification reads synthetic metadata only. No external process or CUDA context.
+    fn fixture() -> (tempfile::TempDir, Args, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("gp")).unwrap();
+        let mut files = json!({});
+        for path in [
+            "nuc.nin",
+            "gp/manifest.json",
+            "gp/sequences.2bit",
+            "gp/ambiguity.bitset",
+            "sr.mmi",
+            "map-ont.mmi",
+        ] {
+            fs::write(root.join(path), b"index").unwrap();
+            let modified = fs::metadata(root.join(path)).unwrap().modified().unwrap();
+            files[path] = json!({"sha256":"test","size":5,
+                "modified_ms":modified.duration_since(UNIX_EPOCH).unwrap().as_millis()});
+        }
+        let versions = json!(["gpublast builder", "blastn fixture", "minimap2 fixture"]);
+        let bundle = json!({"reference_sha256":"test","versions":versions,"files":files});
+        fs::write(root.join("bundle.json"), bundle.to_string()).unwrap();
+        let query = root.join("query.fa");
+        fs::write(&query, format!(">q\n{}\n", "A".repeat(150))).unwrap();
+        let args = Args {
+            task: Task::Map,
+            bundle: Some(root.to_owned()),
+            blast_db: None,
+            native: false,
+            preset: None,
+            best_hit: false,
+            query,
+            profile: Some(root.join("fixture.json")),
+            threads: None,
+            out: None,
+            blastn: "blastn".into(),
+            minimap2: "minimap2".into(),
+        };
+        let reporting = std::env::var("BLAST_USAGE_REPORT")
+            .unwrap_or_else(|_| "unset".into())
+            .to_ascii_lowercase();
+        let profile = json!({"version":2,"task":"map","indexes":files,"threads":4,
+            "versions":versions,"gp_version":concat!("gpublast ",env!("CARGO_PKG_VERSION")),
+            "gapped_flank":gpublast::search::Options::default().gapped.flank,
+            "reference_sha256":"test","gp_backend":"cuda","blast_usage_report":reporting,
+            "hardware":{"status":"ok","name":"test","total_bytes":1000,"free_bytes":500,
+                "db_read_ms":1.0,"h2d_gbps":4.0},
+            "decisions":[{"length":150,"count":1,"engine":"gp11","fallback_engine":"sr",
+                "required_bytes":400,"advantage_ms":2.0}]});
+        (dir, args, profile)
+    }
+
+    fn classify_fixture(args: &Args, profile: &Value) -> Result<(Route, Value)> {
+        fs::write(args.profile.as_ref().unwrap(), profile.to_string())?;
+        let mut plan = Value::Null;
+        let mut threads = 1;
+        let route = classify(
+            args,
+            args.bundle.as_ref().unwrap(),
+            &mut threads,
+            &mut plan,
+            &mut vec![],
+        )?;
+        assert_eq!(threads, 4);
+        Ok((route, plan))
+    }
+
+    #[test]
+    fn outside_grid_stops_at_a_length_or_count_bound() {
+        let (_dir, args, profile) = fixture();
+        for data in [
+            format!(">q\n{}\n>bad\n!\n", "A".repeat(166)),
+            format!(">q\n{}\n>bad\n!\n", "C".repeat(150)),
+            format!(">q\n{}\n", "A".repeat(200000)),
+        ] {
+            fs::write(&args.query, data).unwrap();
+            let (r, plan) = classify_fixture(&args, &profile).unwrap();
+            assert_eq!(r, Route::External(None));
+            assert_eq!(plan["reason"], "outside_calibration");
+            assert_eq!(plan["query_scan_complete"], false);
+            assert!(plan.get("queries").is_none());
+        }
+        fs::write(&args.query, b">ok\nATGC\n>q\n").unwrap();
+        assert!(fasta::read_bounded(&args.query, 2, 10).is_err());
+    }
+
+    #[test]
+    fn placement_reads_wrapped_gzip_fastq_with_bounded_planning() {
+        use std::io::Write;
+        let (_dir, args, mut profile) = fixture();
+        let seq = "ACG".repeat(50);
+        let data = format!(
+            "@read/1 sample\n{}\n{}\n+read/1\n{}\n",
+            &seq[..50],
+            &seq[50..],
+            "I".repeat(150)
+        );
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(data.as_bytes()).unwrap();
+        fs::write(&args.query, z.finish().unwrap()).unwrap();
+        let (_, plan) = classify_fixture(&args, &profile).unwrap();
+        assert_eq!(plan["input_format"], "fastq");
+        assert_eq!(plan["query_scan_complete"], true);
+        assert_eq!(plan["min_length"], 150);
+        assert_eq!(
+            fs::read_to_string(fastq_to_fasta(&args.query).unwrap().path()).unwrap(),
+            format!(">read/1\n{seq}\n")
+        );
+        fs::write(&args.query, format!("{data}@read/2\nA\n+\n")).unwrap();
+        let (_, plan) = classify_fixture(&args, &profile).unwrap();
+        assert_eq!(plan["query_scan_complete"], false);
+        assert!(fastq_to_fasta(&args.query).is_err());
+        profile["decisions"][0]["engine"] = "blastn".into();
+        let (_, plan) = classify_fixture(&args, &profile).unwrap();
+        assert_eq!(plan["input_format"], "fastq");
+        assert_eq!(plan["reason"], "constant");
+        fs::write(&args.query, format!("@long\n{}\n", "A".repeat(166))).unwrap();
+        profile["decisions"][0]["engine"] = "gp11".into();
+        let (_, plan) = classify_fixture(&args, &profile).unwrap();
+        assert_eq!(plan["query_scan_complete"], false);
+    }
+
+    #[test]
+    fn quick_grid_cannot_silently_widen_and_cuda_uses_the_validated_records() {
+        let (dir, args, mut profile) = fixture();
+        let path = dir.path().join("bundle.json");
+        let mut bundle: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        bundle["grid"] = json!("quick");
+        fs::write(path, bundle.to_string()).unwrap();
+        assert!(classify_fixture(&args, &profile).is_err());
+        profile["grid"] = json!("quick");
+        assert!(classify_fixture(&args, &profile).is_err());
+        profile["exact_only"] = json!(true);
+        profile["decisions"][0]["min_length"] = json!(146);
+        profile["decisions"][0]["max_length"] = json!(155);
+        let (_, plan) = classify_fixture(&args, &profile).unwrap();
+        assert_eq!(plan["query_scan_complete"], true);
+        let mut records = vec![];
+        classify(&args, dir.path(), &mut 1, &mut Value::Null, &mut records).unwrap();
+        if cfg!(feature = "cuda") {
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].id, "q");
+            assert_eq!(records[0].sequence, vec![b'A'; 150]);
+        }
+    }
+
+    #[test]
+    fn native_query_supports_concatenated_gzip_and_rejects_bad_crc() {
+        use std::io::Write;
+        let (_dir, args, _) = fixture();
+        assert!(uncompressed_query(&args.query).unwrap().is_none());
+        let mut data = Vec::new();
+        for bytes in [b">a\nAGT\n", b">b\nCTG\n"] {
+            let mut z = flate2::write::GzEncoder::new(&mut data, flate2::Compression::fast());
+            z.write_all(bytes).unwrap();
+            z.finish().unwrap();
+        }
+        fs::write(&args.query, &data).unwrap();
+        let tmp = uncompressed_query(&args.query).unwrap().unwrap();
+        assert_eq!(fs::read(tmp.path()).unwrap(), b">a\nAGT\n>b\nCTG\n");
+        assert_eq!(
+            fasta::read_bounded(&args.query, 2, 3)
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
+        data.pop();
+        fs::write(&args.query, data).unwrap();
+        assert!(uncompressed_query(&args.query).is_err());
+    }
+
+    #[test]
+    fn intermediate_cuda_word_size_is_mapping_only() {
+        let (_dir, args, mut profile) = fixture();
+        profile["decisions"][0]["engine"] = "gp15".into();
+        let (choice, plan) = classify_fixture(&args, &profile).unwrap();
+        assert_eq!(plan["calibrated_engine"], "gp15");
+        if cfg!(feature = "cuda") {
+            assert_eq!(
+                choice,
+                Route::Cuda {
+                    engine: Engine::Gp15,
+                    fallback: Some(Engine::Sr),
+                }
+            );
+        }
+        assert_eq!(Engine::Gp15.word_size(), Some(15));
+        assert!(!allowed(Task::Blastn, Engine::Gp15));
+        assert!(!allowed(Task::Megablast, Engine::Gp15));
+    }
+
+    #[test]
+    fn admission_keeps_the_validated_external_engine() {
+        let (dir, args, profile) = fixture();
+        let (choice, plan) = classify_fixture(&args, &profile).unwrap();
+        assert_eq!(plan["index_versions"][0], "gpublast builder");
+        assert_eq!(plan["calibration_versions"][0], profile["gp_version"]);
+        assert_eq!(plan["fallback_engine"], "sr");
+        if cfg!(feature = "cuda") {
+            assert_eq!(
+                choice,
+                Route::Cuda {
+                    engine: Engine::Gp11,
+                    fallback: Some(Engine::Sr),
+                }
+            );
+        } else {
+            assert_eq!(choice, Route::External(Some(Engine::Sr)));
+            assert_eq!(plan["reason"], "cuda_not_compiled");
+        }
+        for (key, value, reason) in [
+            ("db_read_ms", json!(3.0), "transfer_cost"),
+            ("status", json!("error"), "hardware_probe_failed"),
+            ("name", json!("other"), "gpu_changed"),
+        ] {
+            let mut snapshot = profile["hardware"].clone();
+            snapshot[key] = value;
+            fs::write(
+                dir.path().join("current-hardware.json"),
+                snapshot.to_string(),
+            )
+            .unwrap();
+            let (choice, plan) = classify_fixture(&args, &profile).unwrap();
+            assert_eq!(choice, Route::External(Some(Engine::Sr)));
+            assert_eq!(plan["reason"], reason);
+        }
+    }
+
+    #[test]
+    fn doctor_transfer_report_supports_powershell_encodings() {
+        let (dir, args, profile) = fixture();
+        let gpu = &profile["hardware"];
+        let slow = json!({"ready":true,"device":0,"gpu":{"name":gpu["name"],
+            "total_bytes":gpu["total_bytes"],"host_to_device_gb_s":0.000001}})
+        .to_string();
+        let mut wide = vec![0xff, 0xfe];
+        wide.extend(slow.encode_utf16().flat_map(u16::to_le_bytes));
+        let bom = [b"\xef\xbb\xbf".as_slice(), slow.as_bytes()].concat();
+        for bytes in [wide, bom, slow.into_bytes()] {
+            fs::write(dir.path().join("current-hardware.json"), bytes).unwrap();
+            let (choice, plan) = classify_fixture(&args, &profile).unwrap();
+            assert_eq!(choice, Route::External(Some(Engine::Sr)));
+            assert_eq!(plan["reason"], "transfer_cost");
+        }
+        for bytes in [b"".as_slice(), b"\xff\xfe\x00", b"{", br#"{"status":"ok"}"#] {
+            fs::write(dir.path().join("current-hardware.json"), bytes).unwrap();
+            let (choice, plan) = classify_fixture(&args, &profile).unwrap();
+            assert_eq!(choice, Route::External(Some(Engine::Sr)));
+            assert_eq!(plan["reason"], "hardware_probe_failed");
+        }
+    }
+
+    #[test]
+    fn legacy_gpu_decisions_need_recalibration_but_external_routes_still_work() {
+        let (_dir, args, mut profile) = fixture();
+        profile["version"] = json!(1);
+        profile["gapped_flank"] = Value::Null;
+        profile["blast_usage_report"] = Value::Null;
+        profile["decisions"][0]["fallback_engine"] = Value::Null;
+        let (choice, plan) = classify_fixture(&args, &profile).unwrap();
+        assert_eq!(choice, Route::External(None));
+        assert_eq!(plan["reason"], "legacy_gpu_recalibrate");
+        profile["decisions"][0]["engine"] = "map-ont".into();
+        assert_eq!(
+            classify_fixture(&args, &profile).unwrap().0,
+            Route::External(Some(Engine::MapOnt))
+        );
+    }
+
+    #[test]
+    fn incompatible_gpu_settings_and_impossible_fallbacks() {
+        let (_dir, mut args, profile) = fixture();
+        for (key, value) in [
+            ("gp_version", json!("gpublast earlier")),
+            ("gapped_flank", json!(0)),
+        ] {
+            let mut other = profile.clone();
+            other[key] = value;
+            let (choice, plan) = classify_fixture(&args, &other).unwrap();
+            assert_eq!(choice, Route::External(Some(Engine::Sr)));
+            assert_eq!(plan["reason"], "gpu_settings_recalibrate");
+        }
+        for (key, value) in [
+            ("required_bytes", json!(0)),
+            ("advantage_ms", json!(0.)),
+            ("fallback_engine", json!("gp28")),
+        ] {
+            let mut invalid = profile.clone();
+            invalid["decisions"][0][key] = value;
+            assert!(classify_fixture(&args, &invalid).is_err());
+        }
+        let mut local = profile;
+        args.task = Task::Blastn;
+        local["task"] = "blastn".into();
+        assert!(classify_fixture(&args, &local).is_err());
+        local["decisions"][0]["fallback_engine"] = "blastn".into();
+        assert!(classify_fixture(&args, &local).is_ok());
+        local["blast_usage_report"] = Value::Null;
+        assert!(classify_fixture(&args, &local).is_err());
+    }
+
+    #[test]
+    fn blast_reporting_setting_must_match() {
+        assert!(reporting_matches(Some("unset"), None));
+        assert!(reporting_matches(Some("false"), Some("FALSE")));
+        assert!(!reporting_matches(Some("false"), None));
+        assert!(!reporting_matches(Some("unset"), Some("false")));
+        assert!(!reporting_matches(Some("unset"), Some("unset")));
+        assert!(!reporting_matches(None, None));
+    }
 
     #[test]
     fn hardware_admission() {
@@ -576,10 +1184,14 @@ mod tests {
     #[test]
     fn bounded_profile_never_infers_mixed_lengths_or_other_databases() {
         let profile = Profile {
+            grid: None,
             version: 1,
             gp_backend: "cuda".into(),
             hardware: Value::Null,
             gp_version: String::new(),
+            blast_usage_report: None,
+            gapped_flank: None,
+            exact_only: false,
             task: "map".into(),
             versions: vec![],
             indexes: BTreeMap::new(),
@@ -588,44 +1200,55 @@ mod tests {
             decisions: vec![
                 Row {
                     length: 150,
+                    min_length: Some(146),
+                    max_length: Some(155),
                     required_bytes: 0,
                     count: 1,
                     engine: Some(Engine::Gp11),
                     advantage_ms: None,
+                    fallback_engine: None,
                 },
                 Row {
                     length: 150,
+                    min_length: Some(146),
+                    max_length: Some(155),
                     required_bytes: 0,
                     count: 8,
                     engine: None,
                     advantage_ms: None,
+                    fallback_engine: None,
                 },
                 Row {
                     length: 150,
+                    min_length: Some(146),
+                    max_length: Some(155),
                     required_bytes: 0,
                     count: 16,
                     engine: Some(Engine::Sr),
                     advantage_ms: None,
+                    fallback_engine: None,
                 },
             ],
         };
+        let select = |n, min, max| profile.nearest(n, min, max).and_then(|r| r.engine);
+        assert_eq!(select(2, 150, 152), Some(Engine::Gp11));
+        assert_eq!(select(15, 144, 152), Some(Engine::Sr));
+        assert_eq!(select(5, 50, 250), None);
+        assert_eq!(select(8, 150, 150), None);
+        assert_eq!(select(7, 150, 150), None);
+        assert!(profile.check("other", 4).is_err());
+        assert!(profile.check("test", 1).is_err());
+        let mut panel_only = profile;
+        panel_only.exact_only = true;
+        assert!(panel_only.nearest(15, 150, 150).is_none());
+        assert!(panel_only.nearest(16, 146, 156).is_none());
+        assert!(panel_only.nearest(16, 145, 155).is_none());
         assert_eq!(
-            profile.select("test", 4, 2, 150, 152).unwrap(),
-            Some(Engine::Gp11)
-        );
-        assert_eq!(
-            profile.select("test", 4, 15, 144, 152).unwrap(),
+            panel_only.nearest(16, 146, 155).unwrap().engine,
             Some(Engine::Sr)
         );
-        assert_eq!(profile.select("test", 4, 5, 50, 250).unwrap(), None);
-        assert_eq!(profile.select("test", 4, 8, 150, 150).unwrap(), None);
-        assert_eq!(profile.select("test", 4, 7, 150, 150).unwrap(), None);
-        let mut panel_only = profile;
         panel_only.decisions.drain(..2);
-        assert_eq!(panel_only.select("test", 4, 1, 150, 150).unwrap(), None);
-        let profile = panel_only;
-        assert_eq!(profile.select("test", 4, 17, 150, 150).unwrap(), None);
-        assert!(profile.select("other", 4, 1, 150, 150).is_err());
-        assert!(profile.select("test", 1, 1, 150, 150).is_err());
+        assert!(panel_only.nearest(1, 150, 150).is_none());
+        assert!(panel_only.nearest(17, 150, 150).is_none());
     }
 }

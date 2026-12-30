@@ -7,8 +7,9 @@ import sys, collections, bisect
 def blast(path):
     for line in open(path):
         x = line.split('\t')
-        ss, se = int(x[8]), int(x[9])
-        yield x[0], x[1], '+' if ss <= se else '-', min(ss, se), max(ss, se), float(x[11])
+        qs, qe, ss, se = map(int, x[6:10])
+        strand = '+' if (qs <= qe) == (ss <= se) else '-'
+        yield x[0], x[1], strand, min(ss, se), max(ss, se), float(x[11])
 
 def gpublast(path):
     idx = collections.defaultdict(list)

@@ -92,6 +92,26 @@ def _read_truth(path):
     return queries
 
 
+def panel_counts(query_path, truth_path, length, count):
+    """Verify the two-line FASTA records produced by the calibration generator."""
+    labels = _read_truth(truth_path)
+    seen = set()
+    with open(query_path, encoding="ascii") as stream:
+        for header in stream:
+            key = header[1:].strip()
+            bases = stream.readline().strip()
+            if (not header.startswith(">") or key in seen or key not in labels
+                    or abs(len(bases) - length) > length // 10):
+                raise ValueError(f"{query_path}: invalid calibration query or length")
+            seen.add(key)
+    if len(seen) != count or len(labels) != count:
+        raise ValueError(f"{query_path}: query and truth counts differ")
+    positive = [q for q in labels.values() if q.chrom != "*"]
+    if not positive or any(q.end - q.start + 1 != length for q in positive):
+        raise ValueError(f"{truth_path}: missing or mismatched positive origins")
+    return len(positive), count - len(positive)
+
+
 def _paf(fields):
     if len(fields) < 12:
         raise ValueError("expected at least 12 PAF columns")

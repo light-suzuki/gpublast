@@ -1,3 +1,10 @@
+mod bench;
+mod doctor;
+mod local;
+mod mapping;
+mod nucleotide;
+mod primer_fit;
+mod protein;
 mod route;
 mod session;
 use anyhow::{bail, Context, Result};
@@ -23,7 +30,7 @@ use std::{
 #[command(
     name = "gpublast",
     version,
-    about = "Independent nucleotide search with explicit CPU/CUDA backends"
+    about = "CUDA sequence search and read mapping"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -32,18 +39,41 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Benchmark this computer and reference to set up automatic routing.
+    Bench(bench::Args),
+    /// Build or inspect nucleotide, protein and pretranslated databases.
     Db(DbArgs),
+    /// CUDA local nucleotide search with 11-base seeds and gapped statistics.
+    Blastn(Box<nucleotide::Args>),
+    /// CUDA search for highly similar DNA, with 28-base seeds.
+    Megablast(Box<nucleotide::Args>),
+    /// CUDA search for short DNA, with 7-base seeds.
+    BlastnShort(Box<nucleotide::Args>),
+    /// Align protein queries to a protein FASTA with CUDA Smith-Waterman.
+    Blastp(Box<protein::Args>),
+    /// Translate DNA queries in six frames and search a protein FASTA.
+    Blastx(Box<protein::Args>),
+    /// Search translated nucleotide subjects with protein queries.
+    Tblastn(Box<protein::Args>),
+    /// Search all translated query and subject frame pairs on CUDA.
+    Tblastx(Box<protein::Args>),
+    /// Map FASTA/FASTQ reads to a nucleotide database with CUDA (PAF or SAM).
+    Map(Box<mapping::Args>),
     /// Reuse one database for a sequential JSON Lines stream on stdin.
     Session(session::Args),
     /// Experimental, opt-in task routing. Use --out to execute the plan.
     Route(route::Args),
+    /// Advanced nucleotide search with explicit seed, extension and output controls.
     Search(Box<SearchArgs>),
     /// In-silico PCR: binding sites, products and restriction digests of
     /// primer pairs against one or more DBs (e.g. CAPS markers across cultivars).
     Primer(Box<PrimerArgs>),
+    /// Fit full primers to supplied target windows on CUDA for PrimerBLAST-OSS.
+    PrimerFit(primer_fit::Args),
     /// List the built-in restriction enzymes.
     Enzymes,
-    Doctor,
+    /// Check the CUDA driver, GPU memory and PCIe link, optionally time a transfer.
+    Doctor(doctor::Args),
 }
 
 #[derive(Args, Debug)]
@@ -52,9 +82,20 @@ struct DbArgs {
     command: DbCommand,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DbType {
+    Nucleotide,
+    Protein,
+    Translated,
+}
+
 #[derive(Subcommand, Debug)]
 enum DbCommand {
+    /// Pack nucleotide FASTA, encode proteins or translate DNA in six frames.
     Build {
+        /// Protein and translated databases are single files. Nucleotide uses a directory.
+        #[arg(long = "type", value_enum, default_value = "nucleotide")]
+        kind: DbType,
         #[arg(short, long)]
         input: PathBuf,
         #[arg(short, long)]
@@ -180,9 +221,9 @@ struct SearchArgs {
     x_drop: i64,
     #[arg(long, default_value_t = 32)]
     band_width: usize,
-    /// Maximum query and subject flank on each side of a gapped seed anchor.
-    #[arg(long, default_value_t = 2048)]
-    gapped_flank: usize,
+    /// Bases per side of a seed [default: 16384, adjusted to the DP budget].
+    #[arg(long)]
+    gapped_flank: Option<usize>,
     /// Stop a gapped DP side when a whole row falls this far below its best raw
     /// score; "off" computes the full flank (0.2 behaviour).
     #[arg(long, default_value_t = XDrop(Some(DEFAULT_GAPPED_X_DROP)), value_parser = parse_x_drop)]
@@ -243,6 +284,14 @@ struct PrimerArgs {
     /// (tab- or comma-separated, 5'->3').
     #[arg(short, long)]
     primers: PathBuf,
+    /// Test supplied oligos or also their reverse complements in separate
+    /// reactions. Both modes search both strands. Input auto requires CUDA.
+    #[arg(long, value_enum, default_value = "as-supplied")]
+    input_orientation: primer::InputOrientation,
+    /// Primer column written 3' to 5'. Repeat for both. Reverse text before
+    /// searching, without complementing the bases. Results use 5' to 3'.
+    #[arg(long="written-3to5", value_name="COLUMN", value_parser=["F","R"], ignore_case=true)]
+    written_3to5: Vec<String>,
     /// Required. auto: the GPU for large DBs and primer sets, else (or
     /// without a usable GPU) the CPU; the output is identical. `--stats`
     /// reports the choice per DB.
@@ -331,10 +380,20 @@ fn parse_x_drop(value: &str) -> Result<XDrop, String> {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Db(args) => run_db(args.command),
+        Command::Bench(args) => bench::run(args),
+        Command::Blastn(args) => nucleotide::run(*args, Preset::Blastn),
+        Command::Megablast(args) => nucleotide::run(*args, Preset::Megablast),
+        Command::BlastnShort(args) => nucleotide::run(*args, Preset::BlastnShort),
+        Command::Blastp(args) => protein::run(*args, protein::Task::Blastp),
+        Command::Blastx(args) => protein::run(*args, protein::Task::Blastx),
+        Command::Tblastn(args) => protein::run(*args, protein::Task::Tblastn),
+        Command::Tblastx(args) => protein::run(*args, protein::Task::Tblastx),
+        Command::Map(args) => mapping::run(*args),
         Command::Session(args) => session::run(args),
         Command::Route(args) => route::run(args),
         Command::Search(args) => run_search(*args),
         Command::Primer(args) => run_primer(*args),
+        Command::PrimerFit(args) => primer_fit::run(args),
         Command::Enzymes => {
             println!("name\tsite");
             for e in Enzyme::builtin() {
@@ -342,19 +401,20 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Doctor => {
-            println!("GPUBLAST {}", env!("CARGO_PKG_VERSION"));
-            println!("nucleotide-only: yes\ncpu: yes\nautomatic backend selection: --backend auto");
-            println!("cuda feature compiled: {}", cfg!(feature = "cuda"));
-            println!("CUDA runtime/GPU probe: not performed\nextension backend: CPU (multithreaded)\nE-value sidecar: restricted ungapped model (see docs/SIGNIFICANCE.md)");
-            Ok(())
-        }
+        Command::Doctor(args) => doctor::run(args),
     }
 }
 
 fn run_db(command: DbCommand) -> Result<()> {
     match command {
-        DbCommand::Build { input, output } => {
+        DbCommand::Build {
+            kind,
+            input,
+            output,
+        } => {
+            if !matches!(kind, DbType::Nucleotide) {
+                return protein::build(&input, &output, matches!(kind, DbType::Translated));
+            }
             let m = db::build(&input, &output)?;
             println!(
                 "built {}: {} sequences, {} bases",
@@ -364,6 +424,9 @@ fn run_db(command: DbCommand) -> Result<()> {
             );
         }
         DbCommand::Info { db: root } | DbCommand::Verify { db: root } => {
+            if protein::info(&root)? {
+                return Ok(());
+            }
             let d = db::load(&root)?;
             println!(
                 "format: {} v{}\nsequences: {}\nbases: {}\n2-bit bytes: {}\nambiguity bytes: {}",
@@ -464,7 +527,9 @@ fn search_options(args: &SearchArgs) -> Options {
         },
         gapped: GappedOptions {
             band: args.band_width,
-            flank: args.gapped_flank,
+            flank: args.gapped_flank.unwrap_or_else(|| {
+                search::default_gapped_flank(args.band_width, args.max_dp_cells)
+            }),
             max_cells: args.max_dp_cells,
             x_drop: args.gapped_x_drop.0,
         },
@@ -627,6 +692,26 @@ fn primer_rules(args: &PrimerArgs) -> Result<(SiteRules, PcrRules)> {
     Ok((site_rules, pcr_rules))
 }
 
+impl PrimerArgs {
+    fn read_primers(&self) -> Result<PrimerSet> {
+        if self.input_orientation == primer::InputOrientation::Auto && self.backend != Backend::Cuda
+        {
+            bail!("--input-orientation auto requires --backend cuda");
+        }
+        let for_all = self
+            .enzyme
+            .iter()
+            .map(|e| Enzyme::parse(e))
+            .collect::<Result<Vec<_>>>()?;
+        let order = ["F", "R"].map(|name| {
+            self.written_3to5
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(name))
+        });
+        PrimerSet::read_with_order(&self.primers, &for_all, self.input_orientation, order)
+    }
+}
+
 fn run_primer(args: PrimerArgs) -> Result<()> {
     let (site_rules, pcr_rules) = primer_rules(&args)?;
     if args.summary.is_none()
@@ -663,12 +748,7 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
         .num_threads(args.threads)
         .build_global()?;
     let start = Instant::now();
-    let for_all = args
-        .enzyme
-        .iter()
-        .map(|e| Enzyme::parse(e))
-        .collect::<Result<Vec<_>>>()?;
-    let set = PrimerSet::read(&args.primers, &for_all)?;
+    let set = args.read_primers()?;
     let labels: Vec<_> = dbs.iter().map(|(name, _)| name.as_str()).collect();
     let mut annotations = Annotations::read(args.annotations.locus_map.as_deref(), &labels)?;
     let patterns = Patterns::new(&set.primers, site_rules)?;
@@ -839,7 +919,7 @@ fn finish_primer(
             *verdicts.entry(p.verdict.as_str()).or_default() += 1;
         }
     }
-    let report = serde_json::json!({
+    let mut report = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"), "backend": format!("{:?}", args.backend),
         "site_rules": site_rules, "pcr_rules": pcr_rules,
         "pairs": set.pairs.len(), "distinct_primers": set.primers.len(),
@@ -848,6 +928,12 @@ fn finish_primer(
         "dbs": reports.iter().map(|r| &r.stats).collect::<Vec<_>>(),
         "total_seconds": start.elapsed().as_secs_f64(),
     });
+    if args.input_orientation == primer::InputOrientation::Auto {
+        report["input_orientation"] = "auto".into();
+    }
+    if !args.written_3to5.is_empty() {
+        report["written_3to5"] = serde_json::json!(args.written_3to5);
+    }
     if let Some(path) = &args.stats {
         write_new(path, |out| {
             serde_json::to_writer_pretty(out, &report)?;

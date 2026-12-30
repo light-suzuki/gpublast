@@ -1,4 +1,9 @@
-# GPUBLAST architecture (0.7)
+# GPUBLAST architecture (historical 0.7)
+
+This page describes the earlier nucleotide implementation. For current
+commands, GPU memory and output guarantees see [scope](SCOPE.md),
+[nucleotide search](NUCLEOTIDE.md), [protein search](PROTEIN.md),
+[routing](ROUTING.md) and [one-shot performance](PERFORMANCE_0_9.md).
 
 ## Product boundary and execution policy
 

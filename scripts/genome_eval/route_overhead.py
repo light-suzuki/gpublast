@@ -5,12 +5,15 @@ import statistics
 import subprocess
 import time
 from pathlib import Path
-from route_benchmark import arguments, digest
+from route_benchmark import arguments, blast_usage_report, cuda_budget, cuda_report, digest, versions_of
 
 
 def check(args):
     args.out.mkdir(parents=True)
     profile = json.loads(args.profile.read_text())
+    if (profile.get("blast_usage_report") != blast_usage_report()
+            or versions_of(args) != [profile["gp_version"], *profile["versions"][1:]]):
+        raise ValueError("use the calibrated versions and BLAST_USAGE_REPORT from a v2 profile")
     args.threads = profile["threads"]
     if not any(row["engine"] for row in profile["decisions"]):
         raise ValueError("no validated choices to time")
@@ -36,16 +39,21 @@ def check(args):
                         with output.open("xb") as handle:
                             process = subprocess.run(direct, stdout=handle, stderr=subprocess.PIPE,
                                                      timeout=600, check=True)
-                        if fmt == "gp" and json.loads(process.stderr.splitlines()[-1])["search"]["truncated"]:
-                            raise RuntimeError("truncated direct output")
                     else:
                         process = subprocess.run(router + ["--out", output], stdout=subprocess.PIPE,
                                                  stderr=subprocess.PIPE, timeout=600, check=True)
                     times[mode].append((time.perf_counter() - start) * 1000)
+                    if mode == "direct" and fmt == "gp":
+                        stats, _ = cuda_report(process.stderr, engine, profile["gp_version"])
+                        cuda_budget(stats, n, args.threads, stats["emitted_hits"])
+                        if stats["gapped_flank"] != profile["gapped_flank"]:
+                            raise RuntimeError("gapped flank differs from calibration")
                     if mode == "routed":
                         decision = json.loads(process.stdout)
                         if not decision["executed"] or decision["engine"] != engine or decision["reason"] not in ("calibrated", "constant"):
                             raise RuntimeError(decision)
+                        if fmt == "gp" and decision.get("backend") != "cuda":
+                            raise RuntimeError("expected CUDA execution")
                         times["planning_us"].append(decision["planning_us"])
                     hashes.add(digest(output))
             if len(hashes) != 1:

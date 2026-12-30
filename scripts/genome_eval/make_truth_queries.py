@@ -9,17 +9,18 @@ import argparse, gzip, random
 def read_fasta(path):
     op = gzip.open if path.endswith(".gz") else open
     seqs, name, buf = {}, None, []
-    with op(path, "rt") as f:
+    with op(path, "rt", encoding="utf-8-sig") as f:
         for line in f:
             if line.startswith(">"):
                 if name: seqs[name] = "".join(buf)
                 name, buf = line[1:].split()[0], []
             else:
-                buf.append(line.strip().upper())
+                # The database reader omits whitespace when assigning coordinates.
+                buf.append("".join(line.split()).upper())
     if name: seqs[name] = "".join(buf)
     return seqs
 
-COMP = str.maketrans("ACGTN", "TGCAN")
+COMP = str.maketrans("ACGT", "TGCA")
 
 def mutate(s, sub, n_indel, rng):
     s = list(s)
@@ -54,11 +55,11 @@ with open(a.out + ".fa", "w") as fq, open(a.out + ".truth.tsv", "w") as ft:
     while i < a.n:
         attempts += 1
         if attempts > max(10000, 1000 * a.n):
-            ap.error("could not sample enough fragments without ambiguous N bases")
+            ap.error("could not sample enough fragments containing only ACGT bases")
         c = rng.choices(chroms, weights)[0]
         st = rng.randrange(0, len(g[c]) - a.len)
         frag = g[c][st:st + a.len]
-        if frag.count("N") > 0:
+        if any(base not in "ACGT" for base in frag):
             continue
         sub, nin = tiers[i % len(tiers)]
         strand = "+" if rng.random() < 0.5 else "-"

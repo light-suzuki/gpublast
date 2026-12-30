@@ -1,0 +1,226 @@
+//! First-run calibration from the exact Python sources shipped in this build.
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(clap::Args, Debug)]
+pub(super) struct Args {
+    /// Reference FASTA. Genome calibration needs at least one contig longer than 100 kb.
+    #[arg(short, long)]
+    reference: PathBuf,
+    /// Calibrate top subject and strand only for this protein or translation task.
+    #[arg(long, value_enum, requires = "query")]
+    task: Option<crate::protein::Task>,
+    /// Representative FASTA for protein calibration. Use at least 16 distinct queries.
+    #[arg(short, long, requires = "task")]
+    query: Option<PathBuf>,
+    /// New bundle directory. Existing directories are never reused.
+    #[arg(short, long)]
+    out: PathBuf,
+    /// Worker count. Omit to time BLAST+ and minimap2 at up to three settings.
+    #[arg(short, long, value_parser = clap::value_parser!(u32).range(1..))]
+    threads: Option<u32>,
+    /// Test 150 bp x 64 and 1 kb x 16 only (default).
+    #[arg(long, conflicts_with_all = ["full", "extended"])]
+    quick: bool,
+    /// Test the standard 12 length/count pairs.
+    #[arg(long, conflicts_with = "extended")]
+    full: bool,
+    /// Add intermediate batch sizes and 10 kb panels to the full grid.
+    #[arg(long)]
+    extended: bool,
+    /// Path to Python 3.10+ if automatic discovery fails.
+    #[arg(long)]
+    python: Option<PathBuf>,
+}
+
+macro_rules! scripts {
+    ($($name:literal),+ $(,)?) => {
+        &[$(($name, include_bytes!(concat!("../scripts/genome_eval/", $name)).as_slice())),+]
+    };
+}
+
+const SOURCES: &[(&str, &[u8])] = scripts![
+    "prepare_route.py",
+    "route_benchmark.py",
+    "calibrate_route.py",
+    "local_validation.py",
+    "hardware.py",
+    "origin_metrics.py",
+    "make_truth_queries.py",
+    "calibrate_protein.py",
+];
+
+fn python_program(explicit: Option<&Path>) -> Result<Command> {
+    let paths = if let Some(path) = explicit {
+        vec![std::path::absolute(path)?]
+    } else {
+        let names: &[&str] = if cfg!(windows) {
+            &["py.exe", "python.exe", "python3.exe"]
+        } else {
+            &["python3", "python"]
+        };
+        env::split_paths(&env::var_os("PATH").unwrap_or_default())
+            .filter(|dir| dir.is_absolute())
+            .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+            .collect()
+    };
+    for path in paths.into_iter().filter(|p| p.is_file()) {
+        let mut cmd = Command::new(&path);
+        if cfg!(windows) && path.file_name().is_some_and(|n| n == "py.exe") {
+            cmd.arg("-3");
+        }
+        cmd.args(["-B", "-E", "-s", "-S", "-X", "utf8"])
+            .env_remove("PYTHONPATH")
+            .env_remove("PYTHONHOME")
+            .env("PYTHONNOUSERSITE", "1")
+            .env("PYTHONDONTWRITEBYTECODE", "1");
+        let check = Command::new(&path)
+            .args(cmd.get_args())
+            .args([
+                "-I",
+                "-c",
+                "import sys; sys.exit(sys.version_info < (3, 10))",
+            ])
+            .output();
+        if check.is_ok_and(|out| out.status.success()) {
+            return Ok(cmd);
+        }
+    }
+    bail!("bench needs Python 3.10+ on PATH or --python PATH. Install BLAST+ and, for genome calibration, minimap2.")
+}
+
+fn command_args(cmd: &mut Command, dir: &Path, binary: &Path, args: &Args) -> Result<()> {
+    cmd.arg(dir.join(if args.task.is_some() {
+        "calibrate_protein.py"
+    } else {
+        "prepare_route.py"
+    }))
+    .arg("--binary")
+    .arg(binary)
+    .arg("--reference")
+    .arg(std::path::absolute(&args.reference)?)
+    .arg("--bundle")
+    .arg(std::path::absolute(&args.out)?)
+    .arg(if args.extended {
+        "--extended"
+    } else if args.full {
+        "--full"
+    } else {
+        "--quick"
+    });
+    if let (Some(task), Some(query)) = (args.task, &args.query) {
+        cmd.arg("--task")
+            .arg(task.name())
+            .arg("--query")
+            .arg(std::path::absolute(query)?);
+    }
+    if let Some(n) = args.threads {
+        cmd.arg("--threads").arg(n.to_string());
+    } else if let Ok(n) = std::thread::available_parallelism() {
+        cmd.arg("--available-threads").arg(n.to_string());
+    }
+    Ok(())
+}
+
+pub(super) fn run(args: Args) -> Result<()> {
+    ensure!(
+        cfg!(feature = "cuda"),
+        "bench requires a CUDA build. Run gpublast doctor for details."
+    );
+    ensure!(
+        args.reference.is_file(),
+        "missing reference: {}",
+        args.reference.display()
+    );
+    ensure!(
+        !args.out.try_exists()?,
+        "{} already exists. Use a new -o directory.",
+        args.out.display()
+    );
+    let mut cmd = python_program(args.python.as_deref())?;
+    let dir = tempfile::Builder::new()
+        .prefix("gpublast-bench-")
+        .tempdir()?;
+    for (name, source) in SOURCES {
+        fs::write(dir.path().join(name), source)?;
+    }
+    command_args(&mut cmd, dir.path(), &env::current_exe()?, &args)?;
+    let status = cmd
+        .status()
+        .context("could not start the bundled benchmark")?;
+    ensure!(
+        status.success() && args.out.join("bench-summary.json").is_file(),
+        "benchmark incomplete. Check the messages above and rerun with a fresh -o directory."
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    #[test]
+    fn passes_paths_as_separate_arguments_and_defaults_to_quick() {
+        let args = TestCli::parse_from(["bench", "-r", "test genome.fa", "-o", "new plants"]);
+        let mut cmd = Command::new("python");
+        command_args(
+            &mut cmd,
+            Path::new("script folder"),
+            Path::new("binary folder/gpublast"),
+            &args.args,
+        )
+        .unwrap();
+        let argv: Vec<_> = cmd.get_args().collect();
+        assert_eq!(argv[0], Path::new("script folder").join("prepare_route.py"));
+        assert_eq!(argv[2], "binary folder/gpublast");
+        assert_eq!(argv[4], std::path::absolute("test genome.fa").unwrap());
+        assert_eq!(argv[6], std::path::absolute("new plants").unwrap());
+        assert_eq!(argv[7], "--quick");
+        assert!(!argv.iter().any(|v| *v == "--threads"));
+    }
+
+    #[test]
+    fn protein_calibration_requires_representative_queries() {
+        let args = [
+            "bench",
+            "-r",
+            "protein.fa",
+            "-o",
+            "bundle",
+            "--task",
+            "blastx",
+        ];
+        assert!(TestCli::try_parse_from(args).is_err());
+        let cli = TestCli::parse_from(args.into_iter().chain(["-q", "dna queries.fa", "-t", "7"]));
+        let mut cmd = Command::new("python");
+        command_args(&mut cmd, Path::new("scripts"), Path::new("gp"), &cli.args).unwrap();
+        let argv: Vec<_> = cmd.get_args().collect();
+        assert_eq!(argv[0], Path::new("scripts").join("calibrate_protein.py"));
+        assert_eq!(argv[9], "blastx");
+        assert_eq!(argv[11], std::path::absolute("dna queries.fa").unwrap());
+    }
+
+    #[test]
+    fn grid_and_threads_must_be_unambiguous() {
+        for flags in [
+            ["--quick", "--extended"],
+            ["--full", "--extended"],
+            ["--full", "--quick"],
+            ["-t", "0"],
+        ] {
+            let base = ["bench", "-r", "ref.fa", "-o", "out"];
+            assert!(TestCli::try_parse_from(base.into_iter().chain(flags)).is_err());
+        }
+    }
+}

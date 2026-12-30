@@ -56,9 +56,19 @@ jobs:
       - run: cargo check --locked --features cuda --all-targets
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --features cuda --all-targets -- -D warnings
-      - run: cargo test --locked --features cuda --bin gpublast route::tests
+      - run: >-
+          cargo test --locked --features cuda --bin gpublast --
+          route:: doctor::tests bench::tests protein::database::tests
+          protein::device::packed_tripeptides
+          protein::sequence::tests::routed_catalog_matches_fasta_after_query_replacement
+          mapping::input::tests
+      - run: >-
+          cargo test --locked --features cuda --lib --
+          evalue::tests seed::dictionary_tests primer::input_orientation_tests
+          cuda::seed_directory_ranges_and_limits cuda::dp_trace_offsets_and_bounds
       - run: python3 -m unittest discover -s scripts/genome_eval -p 'test_*.py'
       - run: sudo apt-get update && sudo apt-get install -y ncbi-blast+
+      - run: cargo test --locked --features cuda --lib evalue::tests::native_reference -- --ignored
       - run: cargo build --locked --features cuda
       - run: python3 scripts/genome_eval/test_native_routes.py --binary target/debug/gpublast
       - run: python3 scripts/test_kernel.py
