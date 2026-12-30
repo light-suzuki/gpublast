@@ -58,7 +58,7 @@ pub struct Alignment {
     pub ops: Vec<u8>,
 }
 
-fn xdrop<I: Iterator<Item = (u8, u8)>>(pairs: I, scoring: Scoring) -> usize {
+fn xdrop<I: Iterator<Item = (u8, u8)>>(pairs: I, scoring: Scoring) -> (usize, i64) {
     let mut score = 0i64;
     let mut best = 0i64;
     let mut length = 0usize;
@@ -72,13 +72,21 @@ fn xdrop<I: Iterator<Item = (u8, u8)>>(pairs: I, scoring: Scoring) -> usize {
             break;
         }
     }
-    length
+    (length, best)
 }
 
-pub fn ungapped(db: &Database, q: &[u8], seed: Seed, k: usize, scoring: Scoring) -> Alignment {
+/// The seed is an exact match. The gapped prefilter needs neither an edit
+/// script nor a second pass over the matched bases.
+pub(crate) fn ungapped_bounds(
+    db: &Database,
+    q: &[u8],
+    seed: Seed,
+    k: usize,
+    scoring: Scoring,
+) -> (usize, usize, i64) {
     let s = &db.manifest.sequences[seed.subject];
     let left_n = seed.q0.min(seed.s0.min(usize::MAX as u64) as usize);
-    let left = xdrop(
+    let (left, left_score) = xdrop(
         (0..left_n).map(|i| {
             (
                 q[seed.q0 - i - 1],
@@ -89,7 +97,7 @@ pub fn ungapped(db: &Database, q: &[u8], seed: Seed, k: usize, scoring: Scoring)
     );
     let right_n = (q.len() - seed.q0 - k)
         .min((s.length - seed.s0 - k as u64).min(usize::MAX as u64) as usize);
-    let right = xdrop(
+    let (right, right_score) = xdrop(
         (0..right_n).map(|i| {
             (
                 q[seed.q0 + k + i],
@@ -98,14 +106,20 @@ pub fn ungapped(db: &Database, q: &[u8], seed: Seed, k: usize, scoring: Scoring)
         }),
         scoring,
     );
-    let q0 = seed.q0 - left;
-    let q1 = seed.q0 + k + right;
-    let s0 = seed.s0 - left as u64;
+    (
+        seed.q0 - left,
+        seed.q0 + k + right,
+        left_score + k as i64 * scoring.reward + right_score,
+    )
+}
+
+pub fn ungapped(db: &Database, q: &[u8], seed: Seed, k: usize, scoring: Scoring) -> Alignment {
+    let s = &db.manifest.sequences[seed.subject];
+    let (q0, q1, score) = ungapped_bounds(db, q, seed, k, scoring);
+    let s0 = seed.s0 - (seed.q0 - q0) as u64;
     let mut ops = Vec::with_capacity(q1 - q0);
-    let mut score = 0;
     for (i, &a) in q[q0..q1].iter().enumerate() {
         let b = decode_base(db, s.offset + s0 + i as u64).unwrap_or(4);
-        score += scoring.pair(a, b);
         ops.push(if a < 4 && a == b { b'=' } else { b'X' });
     }
     Alignment {

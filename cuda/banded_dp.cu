@@ -70,8 +70,7 @@ extern "C" __global__ void banded_extend(
     const unsigned char* amb,
     u64 total,
     const unsigned char* qbases,
-    const u64* task64,      // per task: q_first, s_first, trace offset, ops offset
-    const unsigned* task32, // per task: n, m, radius, forward
+    const u64* tasks,  // q_first, s_first, (m,n), (forward,radius,trace offset)
     unsigned ntask,
     int reward,
     int mismatch,
@@ -80,22 +79,51 @@ extern "C" __global__ void banded_extend(
     int has_x,
     long long x_drop,
     unsigned char* trace,
-    unsigned char* ops,
-    int* out)               // per task: score, i, j, ops length, status
+    unsigned* out)     // tail count, 5 words per task, packed traceback tail
 {
     const unsigned lane = threadIdx.x & 31;
     const u64 task = ((u64)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (task >= ntask) return;  // whole warps exit together
-    const u64 qf = task64[4 * task];
-    const u64 sf = task64[4 * task + 1];
-    unsigned char* tr = trace + task64[4 * task + 2];
-    unsigned char* op = ops + task64[4 * task + 3];
-    const int n = (int)task32[4 * task];
-    const int m = (int)task32[4 * task + 1];
-    const int r = (int)task32[4 * task + 2];
-    const bool fwd = task32[4 * task + 3] != 0;
+    const u64 qf = tasks[4 * task];
+    const u64 sf = tasks[4 * task + 1];
+    const u64 dims = tasks[4 * task + 2];
+    const u64 flags = tasks[4 * task + 3];
+    unsigned char* tr = trace + (unsigned)flags;
+    const int n = (int)(unsigned)dims;
+    const int m = (int)(dims >> 32);
+    const int r = (int)((flags >> 32) & 255);
+    const bool fwd = (flags >> 40) != 0;
     const int width = 2 * r + 1;
     const int first = (int)lane * CHUNKS;  // column of slot 0
+#define SUBJECT(x) ((x) >= 0 && (x) < m ? base_at(packed, amb, total, fwd ? sf + (u64)(x) : sf - (u64)(x)) : 4u)
+#define QUERY(x) (qbases[fwd ? qf + (u64)(x) : qf - (u64)(x)])
+
+    // A perfect diagonal through the shorter side attains the upper bound.
+    // Every prefix sets a new best (so X-drop cannot stop it), and any gap
+    // or mismatch would strictly lower the score. Never count N against N.
+    const int common = min(n, m);
+    bool exact = true;
+    for (int base = 0; base < common; base += 32) {
+        const int at = base + (int)lane;
+        bool equal = true;
+        if (at < common) {
+            const unsigned q = QUERY(at);
+            equal = q < 4 && q == SUBJECT(at);
+        }
+        if (!__all_sync(FULL, equal)) {
+            exact = false;
+            break;
+        }
+    }
+    if (exact) {
+        if (lane == 0) {
+            unsigned* o = out + 1 + 5 * task;
+            o[0] = common * reward;
+            o[1] = o[2] = o[3] = common;
+            o[4] = common <= 16 ? 0u : FULL; // implicit '=' run
+        }
+        return;
+    }
 
     int pm[CHUNKS], pi[CHUNKS], pd[CHUNKS];
 #pragma unroll
@@ -108,7 +136,6 @@ extern "C" __global__ void banded_extend(
     // (4 outside the side). Row i holds j = i + c - r, so moving down a row
     // shifts every column's base one column left: the next row's column c is
     // this row's column c + 1, and only the last column needs a new base.
-#define SUBJECT(x) ((x) >= 0 && (x) < m ? base_at(packed, amb, total, fwd ? sf + (u64)(x) : sf - (u64)(x)) : 4u)
     unsigned sv[CHUNKS];
 #pragma unroll
     for (int t = 0; t < CHUNKS; ++t) {
@@ -116,16 +143,25 @@ extern "C" __global__ void banded_extend(
         sv[t] = c < width ? SUBJECT(c - r) : 4u;  // row 1: s[1 + c - r - 1]
     }
     const int last_lane = (width - 1) / CHUNKS, last_t = (width - 1) % CHUNKS;
-    int best = 0, bi = 0, bj = 0, bs = 0;
+    // Load the next 32 query bases and right-edge subject bases cooperatively.
+    // Only the final column consumes the new subject base, but all lanes shuffle.
+    unsigned q_chunk = 4, s_chunk = 4;
+    int best = 0, bi = 0, bj = 0;
     for (int i = 0; i <= n; ++i) {
         if (i >= 2) {
+            const int slot = (i - 2) & 31;
+            if (slot == 0) {
+                const int at = i + r - 1 + (int)lane;
+                s_chunk = SUBJECT(at);
+            }
+            const unsigned edge = __shfl_sync(FULL, s_chunk, slot);
             unsigned shifted[CHUNKS];
 #pragma unroll
             for (int t = 0; t < CHUNKS; ++t) NEXT(sv, t, 4u, shifted[t]);
 #pragma unroll
             for (int t = 0; t < CHUNKS; ++t) {
                 sv[t] = shifted[t];
-                if (t == last_t && (int)lane == last_lane) sv[t] = SUBJECT(i + r - 1);
+                if (t == last_t && (int)lane == last_lane) sv[t] = edge;
             }
         }
         const int lo = i > r ? i - r : 0;
@@ -135,7 +171,16 @@ extern "C" __global__ void banded_extend(
         const int cs = lo == 0 ? c0 + 1 : c0;   // first column with j >= 1
         const int ce = hi + r - i;              // last valid column
         unsigned qa = 4;
-        if (i > 0) qa = qbases[fwd ? qf + (u64)(i - 1) : qf - (u64)(i - 1)];
+        if (i > 0) {
+            const int slot = (i - 1) & 31;
+            if (slot == 0) {
+                const int at = i - 1 + (int)lane;
+                q_chunk = at < n ? QUERY(at) : 4u;
+            }
+            qa = __shfl_sync(FULL, q_chunk, slot);
+        }
+#undef QUERY
+#undef SUBJECT
 
         int cm[CHUNKS], ci[CHUNKS], cd[CHUNKS], lm[CHUNKS], li[CHUNKS];
         unsigned tb[CHUNKS];
@@ -218,33 +263,27 @@ extern "C" __global__ void banded_extend(
             if (c >= c0 && c <= ce) rb = max(rb, max(cm[t], max(ci[t], cd[t])));
         }
         // Pass 3: row maximum and its first (lowest j) cell.
+#if __CUDA_ARCH__ >= 800
+        rb = __reduce_max_sync(FULL, rb);
+#else
 #pragma unroll
         for (int d = 16; d > 0; d >>= 1) rb = max(rb, __shfl_xor_sync(FULL, rb, d));
+#endif
         if (rb > best) {
-            // This lane's first maximal cell, then the first such lane.
-            int hm = 0, hi_ = 0, hd = 0, hc = -1;
+            // An insertion scores below its previous-row predecessor, and
+            // a deletion below its left neighbour. With positive gap costs,
+            // only M can set a new global best. Keep the lowest tied column.
+            int hc = -1;
 #pragma unroll
             for (int t = CHUNKS - 1; t >= 0; --t) {
-                const int c = first + t;
-                if (c >= c0 && c <= ce && max(cm[t], max(ci[t], cd[t])) == rb) {
-                    hm = cm[t];
-                    hi_ = ci[t];
-                    hd = cd[t];
-                    hc = c;
-                }
+                if (cm[t] == rb) hc = first + t;
             }
             const unsigned ballot = __ballot_sync(FULL, hc >= 0);
             const int src = __ffs(ballot) - 1;
-            const int vm = __shfl_sync(FULL, hm, src);
-            const int vi = __shfl_sync(FULL, hi_, src);
-            const int vd = __shfl_sync(FULL, hd, src);
             const int vc = __shfl_sync(FULL, hc, src);
-            int v, s;
-            best3(vm, vi, vd, v, s);
-            best = v;
+            best = rb;
             bi = i;
             bj = i + vc - r;
-            bs = s;
         }
         unsigned char* row = tr + (u64)i * (u64)width;
 #pragma unroll
@@ -260,97 +299,50 @@ extern "C" __global__ void banded_extend(
     // Make every lane's trace stores visible to lane 0.
     __syncwarp();
     if (lane != 0) return;
-    // Traceback, as align::traceback, writing operations from the best cell
-    // back to the origin (the host reverses them).
-    int i = bi, j = bj, state = bs, len = 0, status = 0;
+    // Pack operations while tracing. A short traceback fits the last
+    // metadata word. Only longer paths reserve tail space. Once the first
+    // sixteen steps are known, at most i+j more can be generated.
+    unsigned* tail = out + 1 + 5 * ntask;
+    int i = bi, j = bj, state = 0, len = 0;
+    unsigned word = 0, start = 0;
+    bool bad = false;
     while (i != 0 || j != 0) {
         if (abs(i - j) > r || j > m) {
-            status = 1;
+            bad = true;
             break;
         }
         const unsigned back = tr[(u64)i * (u64)width + (u64)(j + r - i)];
         const int prev = (back >> (2 * state)) & 3;
+        unsigned op;
         if (state == 0 && i > 0 && j > 0) {
-            op[len++] = (back & 64u) ? '=' : 'X';
+            op = (back & 64u) ? 0 : 1;
             --i;
             --j;
         } else if (state == 1 && i > 0) {
-            op[len++] = 'I';
+            op = 2;
             --i;
         } else if (state == 2 && j > 0) {
-            op[len++] = 'D';
+            op = 3;
             --j;
         } else {
-            status = 2;
+            bad = true;
             break;
+        }
+        word |= op << (2 * (len & 15));
+        ++len;
+        if ((len & 15) == 0 && (len != 16 || i || j)) {
+            if (len == 16)
+                start = atomicAdd(out, (unsigned)(16 + i + j + 15) / 16u);
+            tail[start + len/16 - 1] = word;
+            word = 0;
         }
         state = prev;
     }
-    int* o = out + 5 * task;
+    if (len > 16 && (len & 15)) tail[start + len/16] = word;
+    unsigned* o = out + 1 + 5 * task;
     o[0] = best;
     o[1] = bi;
     o[2] = bj;
-    o[3] = len;
-    o[4] = status;
-}
-
-// Copies each task's traceback (out[5t+3] bytes at its ops offset) into one
-// compact buffer at dst_off[t], 2 bits per operation (= 0, X 1, I 2, D 3;
-// four per byte, the first in the low bits). One warp per task. It also
-// checks that the operations consume exactly the reported query (out[5t+1])
-// and subject (out[5t+2]) lengths, and sets *bad otherwise.
-extern "C" __global__ void pack_ops(
-    const unsigned char* ops,
-    const u64* task64,
-    const int* out,
-    const u64* dst_off,
-    unsigned ntask,
-    unsigned char* dst,
-    unsigned* bad)
-{
-    const unsigned lane = threadIdx.x & 31;
-    const u64 task = ((u64)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (task >= ntask) return;
-    const unsigned char* src = ops + task64[4 * task + 3];
-    const int len = out[5 * task + 3];
-    unsigned char* d = dst + dst_off[task];
-    const int nbytes = (len + 3) / 4;
-    int nq = 0, ns = 0, invalid = 0;
-    for (int b = (int)lane; b < nbytes; b += 32) {
-        unsigned v = 0;
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int at = 4 * b + q;
-            if (at < len) {
-                const unsigned char c = src[at];
-                unsigned code = 0;
-                if (c == '=') {
-                    ++nq;
-                    ++ns;
-                } else if (c == 'X') {
-                    code = 1;
-                    ++nq;
-                    ++ns;
-                } else if (c == 'I') {
-                    code = 2;
-                    ++nq;
-                } else if (c == 'D') {
-                    code = 3;
-                    ++ns;
-                } else {
-                    invalid = 1;
-                }
-                v |= code << (2 * q);
-            }
-        }
-        d[b] = (unsigned char)v;
-    }
-#pragma unroll
-    for (int s = 16; s > 0; s >>= 1) {
-        nq += __shfl_xor_sync(FULL, nq, s);
-        ns += __shfl_xor_sync(FULL, ns, s);
-        invalid |= __shfl_xor_sync(FULL, invalid, s);
-    }
-    if (lane == 0 && (invalid || nq != out[5 * task + 1] || ns != out[5 * task + 2]))
-        atomicOr(bad, 1u);
+    o[3] = bad ? FULL : (unsigned)len;
+    o[4] = len <= 16 ? word : start;
 }

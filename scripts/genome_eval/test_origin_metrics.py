@@ -4,9 +4,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from .origin_metrics import score
+    from .origin_metrics import panel_counts, score
 else:
-    from origin_metrics import score
+    from origin_metrics import panel_counts, score
 
 
 TRUTH_HEADER = "qid\tchrom\tstart\tend\tstrand\tsub_rate\tindels\n"
@@ -118,6 +118,20 @@ class OriginMetrics(unittest.TestCase):
         for fmt in ("gp", "blast", "paf"):
             result = self.evaluate(fmt, "")
             self.assertEqual((result["miss"], result["rows"]), (1, 0))
+
+    def test_calibration_panels_require_the_labeled_queries(self):
+        self.truth.write_text(TRUTH_HEADER + ONE + "decoy\t*\t0\t0\t.\t-1\t0\n")
+        query = self.hits.with_suffix(".fa")
+        panel = ">q\n" + "A" * 100 + "\n>decoy\n" + "N" * 100 + "\n"
+        query.write_text(panel)
+        self.assertEqual(panel_counts(query, self.truth, 100, 2), (1, 1))
+        for text, length, count in [
+            (panel, 100, 3), (panel, 99, 2), (panel.replace("decoy", "q"), 100, 2),
+            (panel.replace("decoy", "other"), 100, 2), (panel.replace("N", ""), 100, 2),
+        ]:
+            query.write_text(text)
+            with self.subTest(length=length, count=count), self.assertRaises(ValueError):
+                panel_counts(query, self.truth, length, count)
 
     def test_bad_inputs_stop_with_location(self):
         paf = "q\t100\t0\t100\t+\tchr1\t500\t100\t200\t100\t100\t60"

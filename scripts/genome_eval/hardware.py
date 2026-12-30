@@ -241,7 +241,7 @@ def search_vram(files):
     sizes = {path.name: size for path, size in files}
     packed, ambiguity = sizes["sequences.2bit"], sizes["ambiguity.bitset"]
     tile = 4_194_304
-    scratch = tile * 16 + 4
+    scratch = tile * 8 + 4
     traceback = 1 << 30  # src/search.rs enables device DP only for gapped + auto
     base = packed + ambiguity + scratch
     return dict(

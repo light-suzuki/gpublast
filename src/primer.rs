@@ -359,6 +359,69 @@ pub struct Pair {
     pub enzymes: Vec<usize>,
 }
 
+/// Alternative input oligos are independent reactions. Reference strands
+/// are always searched in both directions, regardless of this setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum InputOrientation {
+    #[default]
+    #[value(alias = "as_supplied")]
+    AsSupplied,
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Hypothesis {
+    original: usize,
+    flip_f: bool,
+    flip_r: bool,
+    // A product with the same ordered pair of oligos has the same sites
+    // and size in every reaction, including when another oligo changes.
+    new_pairing: [bool; 4],
+}
+
+impl Hypothesis {
+    fn label(self) -> &'static str {
+        match (self.flip_f, self.flip_r) {
+            (false, false) => "as_supplied",
+            (false, true) => "rc_R",
+            (true, false) => "rc_F",
+            (true, true) => "rc_FR",
+        }
+    }
+
+    fn changed(self, orientation: Orientation) -> &'static str {
+        match (
+            self.flip_f && orientation != Orientation::RR,
+            self.flip_r && orientation != Orientation::FF,
+        ) {
+            (false, false) => "-",
+            (false, true) => "R",
+            (true, false) => "F",
+            (true, true) => "F,R",
+        }
+    }
+
+    fn counts(self, result: &PairResult) -> (usize, usize) {
+        let mut candidates = 0;
+        let mut new = 0;
+        for o in [
+            Orientation::FR,
+            Orientation::RF,
+            Orientation::FF,
+            Orientation::RR,
+        ] {
+            let count = result.products_by_orientation[o as usize];
+            if self.changed(o) != "-" {
+                candidates += count;
+            }
+            if self.new_pairing[o as usize] {
+                new += count;
+            }
+        }
+        (candidates, new)
+    }
+}
+
 /// Primer pairs with deduplicated primer sequences: a sequence used by several
 /// pairs is searched once.
 #[derive(Debug, Clone, Default)]
@@ -368,6 +431,8 @@ pub struct PrimerSet {
     pub enzymes: Vec<Enzyme>,
     by_seq: HashMap<Vec<u8>, usize>,
     names: HashSet<String>,
+    // Empty for the original input format. Otherwise one entry per reaction.
+    hypotheses: Vec<Hypothesis>,
 }
 
 impl PrimerSet {
@@ -378,6 +443,9 @@ impl PrimerSet {
         reverse: &str,
         enzymes: &[Enzyme],
     ) -> Result<()> {
+        if !self.hypotheses.is_empty() {
+            bail!("add input pairs before expanding orientation hypotheses");
+        }
         let name = name.trim();
         if name.is_empty() || name.contains(char::is_whitespace) {
             bail!("pair name must be non-empty and without whitespace");
@@ -436,6 +504,10 @@ impl PrimerSet {
     /// header needs non-DNA labels in both primer columns.
     /// `for_all` enzymes are added to every pair.
     pub fn read(path: &Path, for_all: &[Enzyme]) -> Result<Self> {
+        Self::read_columns(path, for_all, [false; 2])
+    }
+
+    fn read_columns(path: &Path, for_all: &[Enzyme], written_3to5: [bool; 2]) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
         let mut set = PrimerSet::default();
         let mut first = true;
@@ -471,13 +543,83 @@ impl PrimerSet {
                     Enzyme::parse(spec).with_context(|| format!("primer file line {}", i + 1))?,
                 );
             }
-            set.add_pair(fields[0], fields[1], fields[2], &enzymes)
-                .with_context(|| format!("primer file line {}", i + 1))?;
+            let normalize =
+                |i: usize| written_3to5[i].then(|| fields[i + 1].chars().rev().collect::<String>());
+            let (forward, reverse) = (normalize(0), normalize(1));
+            set.add_pair(
+                fields[0],
+                forward.as_deref().unwrap_or(fields[1]),
+                reverse.as_deref().unwrap_or(fields[2]),
+                &enzymes,
+            )
+            .with_context(|| format!("primer file line {}", i + 1))?;
         }
         if set.pairs.is_empty() {
             bail!("primer file contains no primer pairs");
         }
         Ok(set)
+    }
+
+    pub fn read_oriented(path: &Path, for_all: &[Enzyme], mode: InputOrientation) -> Result<Self> {
+        Self::read_with_order(path, for_all, mode, [false; 2])
+    }
+
+    /// Normalize a 3'-to-5' column by reversing its text, without complementing
+    /// any bases. All hypotheses and reported oligos use 5'-to-3' order.
+    pub fn read_with_order(
+        path: &Path,
+        for_all: &[Enzyme],
+        mode: InputOrientation,
+        written_3to5: [bool; 2],
+    ) -> Result<Self> {
+        let mut set = Self::read_columns(path, for_all, written_3to5)?;
+        if mode == InputOrientation::Auto {
+            set.expand_orientations();
+        }
+        Ok(set)
+    }
+
+    fn expand_orientations(&mut self) {
+        for input in std::mem::take(&mut self.pairs) {
+            let original = self.pairs.len();
+            let f = reverse_complement(&self.primers[input.forward].seq);
+            let r = reverse_complement(&self.primers[input.reverse].seq);
+            let mut seen = HashSet::new();
+            for (flip_f, flip_r) in [(false, false), (false, true), (true, false), (true, true)] {
+                if (flip_f && self.primers[input.forward].seq == f)
+                    || (flip_r && self.primers[input.reverse].seq == r)
+                {
+                    continue;
+                }
+                let mut h = Hypothesis {
+                    original,
+                    flip_f,
+                    flip_r,
+                    ..Default::default()
+                };
+                let mut pair = input.clone();
+                if flip_f || flip_r {
+                    let prefix = format!("{}~{}", input.name, h.label());
+                    pair.name.clone_from(&prefix);
+                    let mut suffix = 2;
+                    while !self.names.insert(pair.name.clone()) {
+                        pair.name = format!("{prefix}~{suffix}");
+                        suffix += 1;
+                    }
+                }
+                if flip_f {
+                    pair.forward = self.intern(f.clone(), format!("{}:F", pair.name));
+                }
+                if flip_r {
+                    pair.reverse = self.intern(r.clone(), format!("{}:R", pair.name));
+                }
+                for (a, b, o) in pair.combinations(Some(&h)) {
+                    h.new_pairing[o as usize] = seen.insert((a, b)) && (flip_f || flip_r);
+                }
+                self.pairs.push(pair);
+                self.hypotheses.push(h);
+            }
+        }
     }
 }
 
@@ -944,6 +1086,30 @@ pub enum Orientation {
     RR,
 }
 
+impl Pair {
+    fn combinations(
+        &self,
+        h: Option<&Hypothesis>,
+    ) -> impl Iterator<Item = (usize, usize, Orientation)> {
+        let (f, r) = (self.forward, self.reverse);
+        // Equal oligos give only one physical pairing. Prefer its unchanged
+        // role when reverse-complementing one input made the two identical.
+        let same = if h.is_some_and(|h| h.flip_f && !h.flip_r) {
+            Orientation::RR
+        } else {
+            Orientation::FF
+        };
+        [
+            (f, r, Orientation::FR),
+            (r, f, Orientation::RF),
+            (f, f, Orientation::FF),
+            (r, r, Orientation::RR),
+        ]
+        .into_iter()
+        .filter(move |&(_, _, o)| f != r || o == same)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Product {
     pub orientation: Orientation,
@@ -1005,6 +1171,8 @@ pub struct PairResult {
     /// Best first (fewest mismatches), at most `max_products_per_pair`.
     pub products: Vec<Product>,
     pub total: usize,
+    /// Counts before listing limits, in FR, RF, FF, RR order.
+    pub products_by_orientation: [usize; 4],
     pub perfect: usize,
     /// Products other than the best within `gel_gap` of its size, and the
     /// fewest total mismatches among them.
@@ -1087,21 +1255,12 @@ pub fn amplify(set: &PrimerSet, sites: &[Site], rules: &PcrRules) -> Vec<PairRes
         .collect();
     set.pairs
         .par_iter()
-        .map(|pair| {
+        .enumerate()
+        .map(|(i, pair)| {
             let (f, r) = (pair.forward, pair.reverse);
-            let combos: &[(usize, usize, Orientation)] = if f == r {
-                &[(f, f, Orientation::FF)]
-            } else {
-                &[
-                    (f, r, Orientation::FR),
-                    (r, f, Orientation::RF),
-                    (f, f, Orientation::FF),
-                    (r, r, Orientation::RR),
-                ]
-            };
             let repeat = over[f] || over[r];
             let visit = |emit: &mut dyn FnMut(Product)| {
-                for &(a, b, o) in combos {
+                for (a, b, o) in pair.combinations(set.hypotheses.get(i)) {
                     if !over[a] && !over[b] {
                         pcr(set, sites, a, b, o, rules, emit);
                     }
@@ -1112,8 +1271,10 @@ pub fn amplify(set: &PrimerSet, sites: &[Site], rules: &PcrRules) -> Vec<PairRes
             let limit = rules.max_products_per_pair;
             let mut products = Vec::new();
             let (mut total, mut perfect) = (0, 0);
+            let mut products_by_orientation = [0; 4];
             visit(&mut |p| {
                 total += 1;
+                products_by_orientation[p.orientation as usize] += 1;
                 perfect += usize::from(p.mismatches() == 0);
                 products.push(p);
                 if products.len() >= limit.saturating_add(limit.max(256)) {
@@ -1158,6 +1319,7 @@ pub fn amplify(set: &PrimerSet, sites: &[Site], rules: &PcrRules) -> Vec<PairRes
             PairResult {
                 products,
                 total,
+                products_by_orientation,
                 perfect,
                 comigrating,
                 comigrating_mismatches,
@@ -1241,6 +1403,34 @@ pub fn auto_device(bases: u64, primers: usize) -> bool {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
+pub struct OrientationStats {
+    pub input_pairs: usize,
+    pub reactions: usize,
+    pub as_supplied_products: usize,
+    pub distinct_candidates: usize,
+    pub incomplete_reactions: usize,
+}
+
+fn orientation_stats(set: &PrimerSet, pairs: &[PairResult]) -> Option<OrientationStats> {
+    if set.hypotheses.is_empty() {
+        return None;
+    }
+    let mut totals = OrientationStats {
+        reactions: pairs.len(),
+        ..Default::default()
+    };
+    for (i, (h, result)) in set.hypotheses.iter().zip(pairs).enumerate() {
+        if i == h.original {
+            totals.input_pairs += 1;
+            totals.as_supplied_products += result.total;
+        }
+        totals.distinct_candidates += h.counts(result).1;
+        totals.incomplete_reactions += usize::from(result.verdict == Verdict::Repeat);
+    }
+    Some(totals)
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct DbStats {
     pub memory: crate::memory::MemoryPlan,
     pub label: String,
@@ -1258,6 +1448,8 @@ pub struct DbStats {
     pub sites: usize,
     pub primers_over_site_cap: usize,
     pub products: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orientation_counts: Option<OrientationStats>,
 }
 
 /// Everything the writers need from one DB, so the DB itself can be dropped.
@@ -1311,6 +1503,7 @@ pub fn report(
             .filter(|&&c| c > rules.max_sites_per_primer)
             .count(),
         products: pairs.iter().map(|p| p.total).sum(),
+        orientation_counts: orientation_stats(set, &pairs),
         ..Default::default()
     };
     DbReport {
@@ -1323,15 +1516,47 @@ pub fn report(
     }
 }
 
+const INPUT_COLUMNS: &str = "\tinput_pair\tinput_hypothesis\tinput_forward\tinput_reverse\tforward_oligo\treverse_oligo\toriginal_search_complete";
+
+fn oligo(set: &PrimerSet, id: usize) -> &str {
+    std::str::from_utf8(&set.primers[id].seq).expect("normalized primer is ASCII")
+}
+
+fn write_input(
+    out: &mut dyn Write,
+    set: &PrimerSet,
+    report: &DbReport,
+    pair: &Pair,
+    h: Hypothesis,
+) -> Result<()> {
+    let original = &set.pairs[h.original];
+    let complete = report.pairs[h.original].verdict != Verdict::Repeat;
+    write!(
+        out,
+        "\t{}\t{}\t{}\t{}\t{}\t{}\t{complete}",
+        original.name,
+        h.label(),
+        oligo(set, original.forward),
+        oligo(set, original.reverse),
+        oligo(set, pair.forward),
+        oligo(set, pair.reverse),
+    )?;
+    Ok(())
+}
+
 pub fn write_products(out: &mut dyn Write, set: &PrimerSet, reports: &[DbReport]) -> Result<()> {
-    writeln!(
+    write!(
         out,
         "db\tpair\torientation\tsubject\tstart\tend\tsize\tleft_mismatches\tleft_3p_mismatches\tright_mismatches\tright_3p_mismatches\tdigest"
     )?;
+    if !set.hypotheses.is_empty() {
+        write!(out, "{INPUT_COLUMNS}\tsequence_status\tchanged_primers\tnew_candidate\tleft_oligo\tright_oligo")?;
+    }
+    writeln!(out)?;
     for r in reports {
         for (i, pair) in set.pairs.iter().enumerate() {
             for (p, digest) in r.pairs[i].products.iter().zip(&r.digests[i]) {
-                writeln!(
+                write!(
                     out,
                     "{}\t{}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     r.label,
@@ -1347,6 +1572,23 @@ pub fn write_products(out: &mut dyn Write, set: &PrimerSet, reports: &[DbReport]
                     p.right.three_prime,
                     format_digest(set, pair, digest)
                 )?;
+                if let Some(&h) = set.hypotheses.get(i) {
+                    write_input(out, set, r, pair, h)?;
+                    let changed = h.changed(p.orientation);
+                    let status = if changed == "-" {
+                        "as_supplied"
+                    } else {
+                        "reverse_complement_candidate"
+                    };
+                    write!(
+                        out,
+                        "\t{status}\t{changed}\t{}\t{}\t{}",
+                        h.new_pairing[p.orientation as usize],
+                        oligo(set, p.left.primer as usize),
+                        oligo(set, p.right.primer as usize)
+                    )?;
+                }
+                writeln!(out)?;
             }
         }
     }
@@ -1397,10 +1639,17 @@ fn caps_enzymes(set: &PrimerSet, pair: &Pair, reports: &[DbReport], i: usize) ->
 }
 
 pub fn write_summary(out: &mut dyn Write, set: &PrimerSet, reports: &[DbReport]) -> Result<()> {
-    writeln!(
+    write!(
         out,
         "pair\tdb\tverdict\tproducts\tperfect\tcomigrating\tcomigrating_min_mismatches\tlisted\tbest_orientation\tbest_subject\tbest_start\tbest_end\tbest_size\tbest_mismatches\tforward_sites\treverse_sites\tbest_digest\tdiffers_across_dbs\tcaps_enzymes"
     )?;
+    if !set.hypotheses.is_empty() {
+        write!(
+            out,
+            "{INPUT_COLUMNS}\tas_supplied_products\tcandidate_products\tnew_candidates"
+        )?;
+    }
+    writeln!(out)?;
     for (i, pair) in set.pairs.iter().enumerate() {
         let differs = if reports.len() < 2 {
             "-"
@@ -1443,7 +1692,7 @@ pub fn write_summary(out: &mut dyn Write, set: &PrimerSet, reports: &[DbReport])
                 )?,
                 None => write!(out, "\t-\t-\t-\t-\t-\t-")?,
             }
-            writeln!(
+            write!(
                 out,
                 "\t{}\t{}\t{}\t{}\t{}",
                 result.sites[0],
@@ -1454,6 +1703,12 @@ pub fn write_summary(out: &mut dyn Write, set: &PrimerSet, reports: &[DbReport])
                 differs,
                 caps
             )?;
+            if let Some(&h) = set.hypotheses.get(i) {
+                write_input(out, set, r, pair, h)?;
+                let (candidates, new) = h.counts(result);
+                write!(out, "\t{}\t{candidates}\t{new}", result.total - candidates)?;
+            }
+            writeln!(out)?;
         }
     }
     Ok(())
@@ -1538,4 +1793,135 @@ pub fn write_site_context(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod input_orientation_tests {
+    use super::*;
+    use clap::ValueEnum;
+
+    const F: &str = "ACGTTGATCGAATCCGTAGA";
+    const R: &str = "GTCACCATGACAGTTCGACA";
+    const PAL: &str = "ACGTACGTACGT";
+
+    fn rc(s: &str) -> String {
+        String::from_utf8(reverse_complement(s.as_bytes())).unwrap()
+    }
+
+    #[test]
+    fn literal_mode_has_legacy_headers_and_both_spellings() {
+        for name in ["as-supplied", "as_supplied"] {
+            assert_eq!(
+                InputOrientation::from_str(name, false).unwrap(),
+                InputOrientation::default()
+            );
+        }
+        let mut set = PrimerSet::default();
+        set.add_pair("M", F, R, &[]).unwrap();
+        let mut products = Vec::new();
+        let mut summary = Vec::new();
+        write_products(&mut products, &set, &[]).unwrap();
+        write_summary(&mut summary, &set, &[]).unwrap();
+        assert_eq!(String::from_utf8(products).unwrap(),
+            "db\tpair\torientation\tsubject\tstart\tend\tsize\tleft_mismatches\tleft_3p_mismatches\tright_mismatches\tright_3p_mismatches\tdigest\n");
+        assert_eq!(String::from_utf8(summary).unwrap(),
+            "pair\tdb\tverdict\tproducts\tperfect\tcomigrating\tcomigrating_min_mismatches\tlisted\tbest_orientation\tbest_subject\tbest_start\tbest_end\tbest_size\tbest_mismatches\tforward_sites\treverse_sites\tbest_digest\tdiffers_across_dbs\tcaps_enzymes\n");
+        assert!(!serde_json::to_value(DbStats::default())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("orientation_counts"));
+    }
+
+    #[test]
+    fn independent_inputs_reuse_sequences_and_enzyme_ids() {
+        let mut set = PrimerSet::default();
+        let enzyme = Enzyme::parse("EcoRI").unwrap();
+        set.add_pair("M", F, R, &[enzyme]).unwrap();
+        set.add_pair("M~rc_R", PAL, PAL, &[]).unwrap();
+        set.add_pair("M~rc_R~2", PAL, F, &[]).unwrap();
+        assert!(set.add_pair("M", F, R, &[]).is_err());
+        set.expand_orientations();
+        assert_eq!(set.primers.len(), 5);
+        assert_eq!(set.pairs.len(), 7);
+        assert_eq!(set.pairs[1].name, "M~rc_R~3");
+        assert_eq!(set.pairs[4].name, "M~rc_R");
+        assert_eq!(set.pairs[5].name, "M~rc_R~2");
+        assert_eq!(set.pairs[6].reverse, set.pairs[2].forward);
+        let fs = [F.to_owned(), F.to_owned(), rc(F), rc(F)];
+        let rs = [R.to_owned(), rc(R), R.to_owned(), rc(R)];
+        for (i, pair) in set.pairs[..4].iter().enumerate() {
+            assert_eq!(oligo(&set, pair.forward), fs[i]);
+            assert_eq!(oligo(&set, pair.reverse), rs[i]);
+            assert_eq!(pair.enzymes, [0]);
+            assert_eq!(set.hypotheses[i].original, 0);
+        }
+        assert!(set.pairs[4..].iter().all(|p| p.enzymes.is_empty()));
+        assert!(set.add_pair("late", F, R, &[]).is_err());
+    }
+
+    #[test]
+    fn flip_entire_oligo_before_selecting_the_binding_suffix() {
+        let mut set = PrimerSet::default();
+        let long = format!("{F}{R}");
+        set.add_pair("long", &long, PAL, &[]).unwrap();
+        set.expand_orientations();
+        assert_eq!(set.pairs.len(), 2);
+        assert_eq!(set.hypotheses[1].label(), "rc_F");
+        let changed = &set.primers[set.pairs[1].forward];
+        assert_eq!(
+            changed.binding(),
+            reverse_complement(&long.as_bytes()[..MAX_BINDING])
+        );
+        assert_eq!(changed.tail_len(), long.len() - MAX_BINDING);
+    }
+
+    #[test]
+    fn self_pairs_keep_the_unchanged_role_and_swaps_are_not_new() {
+        let mut set = PrimerSet::default();
+        set.add_pair("M", F, &rc(F), &[]).unwrap();
+        set.expand_orientations();
+        assert_eq!(set.primers.len(), 2);
+        assert_eq!(set.pairs.len(), 4);
+        for i in 1..=2 {
+            let h = set.hypotheses[i];
+            let combos: Vec<_> = set.pairs[i].combinations(Some(&h)).collect();
+            assert_eq!(combos.len(), 1);
+            assert_eq!(
+                combos[0].2,
+                if i == 1 {
+                    Orientation::FF
+                } else {
+                    Orientation::RR
+                }
+            );
+            assert_eq!(h.changed(combos[0].2), "-");
+        }
+        assert!(set.hypotheses.iter().all(|h| h.new_pairing == [false; 4]));
+    }
+
+    #[test]
+    fn distinct_product_counts_ignore_listing_limits_and_shared_oligos() {
+        let mut set = PrimerSet::default();
+        set.add_pair("M", F, R, &[]).unwrap();
+        set.expand_orientations();
+        let results =
+            [[1, 1, 1, 1], [1, 0, 1, 1], [1, 0, 1, 1], [1, 0, 1, 1]].map(|counts| PairResult {
+                products: Vec::new(),
+                total: counts.iter().sum(),
+                products_by_orientation: counts,
+                perfect: 0,
+                comigrating: 0,
+                comigrating_mismatches: None,
+                verdict: Verdict::Ambiguous,
+                sites: [0, 0],
+            });
+        let totals = orientation_stats(&set, &results).unwrap();
+        assert_eq!(totals.as_supplied_products, 4);
+        assert_eq!(totals.distinct_candidates, 5);
+        assert_eq!(set.hypotheses[1].changed(Orientation::FF), "-");
+        assert_eq!(set.hypotheses[2].changed(Orientation::RR), "-");
+        assert_eq!(set.hypotheses[3].changed(Orientation::RF), "F,R");
+        assert_eq!(set.hypotheses[3].counts(&results[3]), (3, 1));
+    }
 }

@@ -142,13 +142,34 @@ pub struct QueryIndex {
     pub keys: Vec<u64>,
     pub starts: Vec<usize>,
     pub refs: Vec<WordRef>,
-    lookup: WordTable,
+    lookup: Option<HostLookup>,
     pub k: usize,
-    /// Presence bitmap over hashed keys, checked before `lookup`. Almost every
+}
+
+/// CUDA uses the sorted keys directly. CPU and automatic selection also
+/// build a hash table so a host scan can probe it without a binary search.
+struct HostLookup {
+    table: WordTable,
+    /// Presence bitmap over hashed keys, checked before `table`. Almost every
     /// reference word is absent from the index; the bitmap (about 16 bits per
     /// key, at least 128 KiB, at most 16 MiB) rejects most of them from cache.
     filter: Vec<u64>,
     filter_shift: u32,
+}
+
+impl HostLookup {
+    fn new(keys: &[u64]) -> Self {
+        let (table, (filter, filter_shift)) = if keys.len() < PAR_MIN {
+            (WordTable::new(keys), build_filter(keys))
+        } else {
+            rayon::join(|| WordTable::new(keys), || build_filter(keys))
+        };
+        Self {
+            table,
+            filter,
+            filter_shift,
+        }
+    }
 }
 
 /// Fewest items a parallel pass splits into pieces of. A split wakes
@@ -187,12 +208,15 @@ impl QueryIndex {
     /// Key id of `key`, or None.
     #[inline]
     pub fn find(&self, key: u64) -> Option<usize> {
+        let Some(lookup) = &self.lookup else {
+            return self.keys.binary_search(&key).ok();
+        };
         let hash = mix(key);
-        let b = hash >> self.filter_shift;
-        if self.filter[(b / 64) as usize] & (1 << (b % 64)) == 0 {
+        let b = hash >> lookup.filter_shift;
+        if lookup.filter[(b / 64) as usize] & (1 << (b % 64)) == 0 {
             return None;
         }
-        self.lookup.get(key, hash)
+        lookup.table.get(key, hash)
     }
 }
 
@@ -204,10 +228,21 @@ pub fn word_mask(k: usize) -> u64 {
     }
 }
 
+#[derive(Debug)]
+pub struct SeedLimit(pub(crate) String);
+
+impl std::fmt::Display for SeedLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SeedLimit {}
+
 pub fn seed_limit_error(limit: usize) -> anyhow::Error {
-    anyhow::anyhow!(
+    SeedLimit(format!(
         "seed limit ({limit}) exceeded; no complete result is available. Increase --max-seeds or word size"
-    )
+    )).into()
 }
 
 /// DUST-style score on every 64-base window of each unambiguous run (or
@@ -280,7 +315,7 @@ impl QueryIndex {
         strand: Strand,
         mask_lowercase: bool,
     ) -> Result<Self> {
-        Self::with_masks(queries, k, strand, mask_lowercase, None)
+        Self::with_masks(queries, k, strand, mask_lowercase, None, true)
     }
 
     pub(crate) fn with_masks(
@@ -289,6 +324,7 @@ impl QueryIndex {
         strand: Strand,
         mask_lowercase: bool,
         dust: Option<&[Vec<bool>]>,
+        host_lookup: bool,
     ) -> Result<Self> {
         if !(1..=32).contains(&k) {
             bail!("word size must be between 1 and 32");
@@ -370,11 +406,7 @@ impl QueryIndex {
         if keys.len() >= u32::MAX as usize {
             bail!("too many distinct query words");
         }
-        let (lookup, (filter, filter_shift)) = if keys.len() < PAR_MIN {
-            (WordTable::new(&keys), build_filter(&keys))
-        } else {
-            rayon::join(|| WordTable::new(&keys), || build_filter(&keys))
-        };
+        let lookup = host_lookup.then(|| HostLookup::new(&keys));
         Ok(Self {
             oriented,
             keys,
@@ -382,8 +414,6 @@ impl QueryIndex {
             refs,
             lookup,
             k,
-            filter,
-            filter_shift,
         })
     }
 
@@ -395,6 +425,29 @@ impl QueryIndex {
     /// order of the remaining keys and occurrences. Returns the number of
     /// removed keys and removed query-word occurrences.
     pub fn retain_keys(&mut self, keep: impl Fn(usize) -> bool) -> (usize, usize) {
+        if self.lookup.is_none() {
+            // A device count pass often leaves most keys intact. Compact
+            // the sorted rows in place, never writing past the current row.
+            let (mut kept, mut dest) = (0, 0);
+            for id in 0..self.keys.len() {
+                if keep(id) {
+                    let (from, end) = (self.starts[id], self.starts[id + 1]);
+                    if kept != id {
+                        self.keys[kept] = self.keys[id];
+                        self.starts[kept] = dest;
+                        self.refs.copy_within(from..end, dest);
+                    }
+                    kept += 1;
+                    dest += end - from;
+                }
+            }
+            let removed = (self.keys.len() - kept, self.refs.len() - dest);
+            self.keys.truncate(kept);
+            self.starts.truncate(kept + 1);
+            self.starts[kept] = dest;
+            self.refs.truncate(dest);
+            return removed;
+        }
         let mut keys = Vec::with_capacity(self.keys.len());
         let mut starts = Vec::with_capacity(self.starts.len());
         let mut refs = Vec::with_capacity(self.refs.len());
@@ -407,12 +460,10 @@ impl QueryIndex {
         }
         starts.push(refs.len());
         let removed = (self.keys.len() - keys.len(), self.refs.len() - refs.len());
-        let lookup = WordTable::new(&keys);
-        (self.filter, self.filter_shift) = build_filter(&keys);
+        self.lookup = Some(HostLookup::new(&keys));
         self.keys = keys;
         self.starts = starts;
         self.refs = refs;
-        self.lookup = lookup;
         removed
     }
 
@@ -514,15 +565,41 @@ fn fill_parallel<S: Sync, T: Send>(
 pub type RawMatch = (u32, u32, u64);
 
 /// Word matches grouped by index key: `hits[starts[id]..starts[id + 1]]` are
-/// the reference occurrences (subject, word start) of key `id`, sorted.
+/// the reference occurrences (subject, word start) of key `id`.
 pub struct Matches {
     starts: Vec<usize>,
     hits: Vec<(u32, u64)>,
+    compact: bool,
+}
+
+// Bias every diagonal by the largest allowed query position. The resulting
+// nonnegative value fits 32 bits for every valid pair in the compact sort.
+const DIAGONAL_BIAS: u64 = u16::MAX as u64;
+const COMPACT_MAX_S0: u64 = u32::MAX as u64 - DIAGONAL_BIAS;
+
+/// One oriented query's (subject, biased diagonal, q0) in sort order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CompactSeed(u64);
+
+impl CompactSeed {
+    pub(crate) fn same_diagonal(&self, other: &Self) -> bool {
+        self.0 >> 16 == other.0 >> 16
+    }
+
+    pub(crate) fn unpack(self, oriented: usize) -> Seed {
+        let q0 = self.0 as u16;
+        Seed {
+            oriented,
+            subject: (self.0 >> 48) as usize,
+            q0: q0 as usize,
+            s0: u64::from((self.0 >> 16) as u32) + u64::from(q0) - DIAGONAL_BIAS,
+        }
+    }
 }
 
 /// A pointer written at disjoint indices from several threads.
 struct SharedSlice<T>(*mut T);
-// SAFETY: users write each index from exactly one thread (see `Matches::new`).
+// SAFETY: users write each index from exactly one thread (see `Matches::group`).
 unsafe impl<T: Send> Sync for SharedSlice<T> {}
 
 impl<T> SharedSlice<T> {
@@ -535,16 +612,45 @@ impl<T> SharedSlice<T> {
 }
 
 impl Matches {
-    /// Groups scan matches by key, in parallel; the input order is
+    /// Groups scan matches by key and sorts each group. The input order is
     /// irrelevant. Key ids must be below `keys` (scans validate them).
     pub fn new(keys: usize, raw: &[RawMatch]) -> Self {
+        let mut grouped = Self::group::<false>(keys, raw);
+        let mut parts = Vec::with_capacity(keys);
+        let mut rest = &mut grouped.hits[..];
+        for w in grouped.starts.windows(2) {
+            let (head, tail) = rest.split_at_mut(w[1] - w[0]);
+            parts.push(head);
+            rest = tail;
+        }
+        // Pieces of at least PAR_MIN matches.
+        let per_piece = (keys * PAR_MIN / raw.len().max(1)).max(1);
+        parts
+            .into_par_iter()
+            .with_min_len(per_piece)
+            .for_each(|p| p.sort_unstable());
+        grouped
+    }
+
+    /// Only for callers that impose a final order in `QueryWords::seeds`.
+    /// Avoid sorting the same hits once per key and again per query.
+    pub(crate) fn for_expansion(keys: usize, raw: &[RawMatch]) -> Self {
+        Self::group::<true>(keys, raw)
+    }
+
+    fn group<const CHECK_COMPACT: bool>(keys: usize, raw: &[RawMatch]) -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let counts: Vec<AtomicUsize> = (0..keys).map(|_| AtomicUsize::new(0)).collect();
-        raw.par_iter()
+        // A non-short-circuiting reduction validates bounds while counting
+        // every hit, even after a large coordinate has disabled packing.
+        let compact = raw
+            .par_iter()
             .with_min_len(PAR_MIN)
-            .for_each(|&(id, _, _)| {
+            .map(|&(id, subject, s0)| {
                 counts[id as usize].fetch_add(1, Ordering::Relaxed);
-            });
+                CHECK_COMPACT && subject <= u16::MAX as u32 && s0 <= COMPACT_MAX_S0
+            })
+            .reduce(|| CHECK_COMPACT, |a, b| a & b);
         let mut starts = Vec::with_capacity(keys + 1);
         let mut total = 0usize;
         starts.push(0);
@@ -567,20 +673,11 @@ impl Matches {
             });
         // SAFETY: every slot below `total` was written exactly once above.
         unsafe { hits.set_len(total) };
-        let mut parts = Vec::with_capacity(keys);
-        let mut rest = &mut hits[..];
-        for w in starts.windows(2) {
-            let (head, tail) = rest.split_at_mut(w[1] - w[0]);
-            parts.push(head);
-            rest = tail;
+        Self {
+            starts,
+            hits,
+            compact,
         }
-        // Pieces of at least PAR_MIN matches.
-        let per_piece = (keys * PAR_MIN / total.max(1)).max(1);
-        parts
-            .into_par_iter()
-            .with_min_len(per_piece)
-            .for_each(|p| p.sort_unstable());
-        Self { starts, hits }
     }
 
     pub fn of(&self, key_id: usize) -> &[(u32, u64)] {
@@ -600,13 +697,16 @@ impl Matches {
 pub struct QueryWords {
     starts: Vec<usize>,
     words: Vec<(usize, u32)>,
+    compact: bool,
 }
 
 impl QueryWords {
     pub fn new(index: &QueryIndex) -> Self {
         let mut counts = vec![0usize; index.oriented.len() + 1];
+        let mut compact = index.lookup.is_none();
         for r in &index.refs {
             counts[r.oriented + 1] += 1;
+            compact &= r.q0 <= u16::MAX as usize;
         }
         for o in 0..index.oriented.len() {
             counts[o + 1] += counts[o];
@@ -622,6 +722,7 @@ impl QueryWords {
         Self {
             starts: counts,
             words,
+            compact,
         }
     }
 
@@ -641,12 +742,61 @@ impl QueryWords {
             .collect()
     }
 
+    pub(crate) fn can_compact(&self, matches: &Matches, sizes: &[usize]) -> bool {
+        self.compact
+            && matches.compact
+            && sizes.iter().all(|&n| n <= 1 << 20)
+            && sizes.iter().sum::<usize>() >= PAR_MIN
+    }
+
+    fn sorted_compact(&self, matches: &Matches, o: usize, n: usize) -> Vec<CompactSeed> {
+        let mut packed = Vec::with_capacity(n);
+        for &(q0, id) in self.of(o) {
+            let bias = DIAGONAL_BIAS - q0 as u64;
+            for &(subject, s0) in matches.of(id as usize) {
+                packed.push(CompactSeed(
+                    (u64::from(subject) << 48) | ((s0 + bias) << 16) | q0 as u64,
+                ));
+            }
+        }
+        packed.sort_unstable();
+        packed
+    }
+
+    /// Keep the sorted words packed until the ungapped pre-pass consumes them.
+    pub(crate) fn compact_seeds(
+        &self,
+        matches: &Matches,
+        counts: &[usize],
+        range: Range<usize>,
+    ) -> Option<Vec<(usize, Vec<CompactSeed>)>> {
+        self.can_compact(matches, &counts[range.clone()]).then(|| {
+            range
+                .into_par_iter()
+                .filter(|&o| counts[o] != 0)
+                .map(|o| (o, self.sorted_compact(matches, o, counts[o])))
+                .collect()
+        })
+    }
+
     /// The seeds of oriented queries `range`, ordered by oriented query,
     /// subject, diagonal (s0 - q0) and q0: the order in which extension
     /// visits them. `counts` are `seed_counts`.
     pub fn seeds(&self, matches: &Matches, counts: &[usize], range: Range<usize>) -> Vec<Seed> {
         let queries: Vec<usize> = range.collect();
         let sizes: Vec<usize> = queries.iter().map(|&o| counts[o]).collect();
+        if self.can_compact(matches, &sizes) {
+            // Sort 8 bytes per hit instead of a full Seed. Each active
+            // query needs at most 8 MiB of temporary host memory.
+            return fill_parallel(&queries, &sizes, |&o, out| {
+                let packed = self.sorted_compact(matches, o, out.len());
+                let n = packed.len();
+                for (slot, item) in out.iter_mut().zip(packed) {
+                    slot.write(item.unpack(o));
+                }
+                n
+            });
+        }
         let mut seeds = fill_parallel(&queries, &sizes, |&o, out| {
             let mut at = 0;
             for &(q0, id) in self.of(o) {
@@ -929,4 +1079,119 @@ fn scan_parts(db: &Database, index: &QueryIndex, limit: usize, chunk: u64) -> Re
         }
         part.len()
     }))
+}
+
+#[cfg(test)]
+mod dictionary_tests {
+    use super::*;
+
+    fn record(sequence: Vec<u8>) -> FastaRecord {
+        FastaRecord {
+            id: "q".to_owned(),
+            description: String::new(),
+            sequence,
+        }
+    }
+
+    #[test]
+    fn cuda_dictionary_retains_rows_and_lookup_ids() {
+        let mut seq = b"ACGTaaGNNNTGCAACGT".to_vec();
+        seq.extend([b'T'; 35]);
+        seq.extend(b"GATCACGTACGT");
+        let mut dust = vec![false; seq.len()];
+        dust[11] = true;
+        let queries = [record(seq)];
+        let masks = [dust];
+        for k in [1, 3, 11, 32] {
+            let build = |host| {
+                QueryIndex::with_masks(&queries, k, Strand::Both, true, Some(&masks), host).unwrap()
+            };
+            let mut host = build(true);
+            let mut cuda = build(false);
+            let mut probes = host.keys.clone();
+            probes.extend([0, 1, u64::MAX - 1, u64::MAX]);
+            for step in 0..5 {
+                let keep = |id: usize| match step {
+                    0 => true,
+                    1 => id % 3 != 1,
+                    2 => id != 0,
+                    _ => false,
+                };
+                assert_eq!(host.retain_keys(keep), cuda.retain_keys(keep));
+                assert!(host.lookup.is_some() && cuda.lookup.is_none());
+                assert_eq!(cuda.keys, host.keys);
+                assert_eq!(cuda.starts, host.starts);
+                assert_eq!(cuda.refs, host.refs);
+                for &key in &probes {
+                    assert_eq!(cuda.find(key), host.find(key));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_hits_expand_in_identical_order_at_compact_limits() {
+        let mut seq = vec![b'N'; u16::MAX as usize + 1];
+        seq[0] = b'A';
+        seq[1] = b'C';
+        seq[u16::MAX as usize] = b'C';
+        let queries = [record(seq), record(b"CA".to_vec())];
+        let index = QueryIndex::with_masks(&queries, 1, Strand::Plus, false, None, false).unwrap();
+        let words = QueryWords::new(&index);
+        assert!(words.compact);
+        let mut raw = vec![(0, 0, COMPACT_MAX_S0), (1, u16::MAX as u32, 0)];
+        raw.extend((0..2 * PAR_MIN).rev().map(|i| {
+            let subject = ((i / 7) % 11) as u32;
+            ((i % 2) as u32, subject, (i % 1024) as u64)
+        }));
+        let grouped = Matches::for_expansion(2, &raw);
+        let sorted = Matches::new(2, &raw);
+        assert!(grouped.compact && !sorted.compact);
+        assert!(sorted.of(0).is_sorted() && sorted.of(1).is_sorted());
+        assert_eq!(grouped.counts(), sorted.counts());
+        let counts = words.seed_counts(&grouped);
+        for range in [0..2, 1..2] {
+            let expected = words.seeds(&sorted, &counts, range.clone());
+            let packed = words
+                .compact_seeds(&grouped, &counts, range.clone())
+                .unwrap();
+            let mut expanded = Vec::new();
+            for (o, items) in packed {
+                for pair in items.windows(2) {
+                    let key = |s: Seed| (s.subject, i128::from(s.s0) - s.q0 as i128);
+                    assert_eq!(
+                        pair[0].same_diagonal(&pair[1]),
+                        key(pair[0].unpack(o)) == key(pair[1].unpack(o))
+                    );
+                }
+                expanded.extend(items.into_iter().map(|s| s.unpack(o)));
+            }
+            assert_eq!(expanded, expected);
+            assert_eq!(words.seeds(&grouped, &counts, range), expected);
+        }
+    }
+
+    #[test]
+    fn wide_coordinates_keep_all_bits_and_count_after_the_first_wide_hit() {
+        let mut seq = vec![b'N'; u16::MAX as usize + 2];
+        seq[u16::MAX as usize + 1] = b'A';
+        let index =
+            QueryIndex::with_masks(&[record(seq)], 1, Strand::Plus, false, None, false).unwrap();
+        let words = QueryWords::new(&index);
+        assert!(!words.compact);
+        for (subject, s0) in [
+            (u16::MAX as u32 + 1, 0),
+            (0, COMPACT_MAX_S0 + 1),
+            (u32::MAX, u64::MAX),
+        ] {
+            let grouped = Matches::for_expansion(1, &[(0, subject, s0), (0, 0, 0)]);
+            assert!(!grouped.compact);
+            let counts = words.seed_counts(&grouped);
+            assert_eq!(counts, [2]);
+            let seeds = words.seeds(&grouped, &counts, 0..1);
+            assert_eq!(seeds[1].subject, subject as usize);
+            assert_eq!(seeds[1].s0, s0);
+            assert_eq!(seeds[1].q0, u16::MAX as usize + 1);
+        }
+    }
 }

@@ -128,17 +128,17 @@ class Hardware(unittest.TestCase):
         # Only packed + ambiguity are resident by default, unlike the sequential read test.
         self.assertEqual(data["search_vram"], dict(
             scan_tile=4_194_304, packed_bytes=hw.MIB + 1, ambiguity_bytes=5,
-            database_bytes=hw.MIB + 6, scratch_bytes=64 * hw.MIB + 4,
+            database_bytes=hw.MIB + 6, scratch_bytes=32 * hw.MIB + 4,
             gapped_auto_traceback_bytes=1024 * hw.MIB,
-            ungapped_lower_bound_bytes=65 * hw.MIB + 10,
-            gapped_auto_lower_bound_bytes=1089 * hw.MIB + 10,
+            ungapped_lower_bound_bytes=33 * hw.MIB + 10,
+            gapped_auto_lower_bound_bytes=1057 * hw.MIB + 10,
         ))
         self.assertEqual(stdout.getvalue(), "")
         for field in (
             "Example GPU", "257.0 MiB free / 12288.0 MiB total",
             "PCIe after transfer Gen3 x16 (reported max Gen4 x16)", "Pageable H2D median 8.00 GB/s",
-            "Reference 1.0 MiB (packed + ambiguity)", "scratch 64.0 MiB", "traceback 1024 MiB",
-            "ungapped 65.0 MiB", "gapped auto DP 1089.0 MiB", "Query buffers, CUDA context",
+            "Reference 1.0 MiB (packed + ambiguity)", "scratch 32.0 MiB", "traceback 1024 MiB",
+            "ungapped 33.0 MiB", "gapped auto DP 1057.0 MiB", "Query buffers, CUDA context",
         ):
             self.assertIn(field, stderr.getvalue())
         driver = self.load.return_value

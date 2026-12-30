@@ -6,7 +6,9 @@ import math
 import statistics
 from pathlib import Path
 
-TOOLS = ("blastn", "megablast", "sr", "map-ont", "gp11", "gp28")
+from route_benchmark import TASKS
+
+TOOLS = tuple(TASKS)
 
 
 def cost_model(times, penalty=0.01):
@@ -53,8 +55,9 @@ def coverage(blast_file, gp_file):
     with blast_file.open(encoding="utf-8") as source:
         for row in source:
             cols = row.split("\t")
-            start, end = map(int, cols[8:10])
-            by_target[cols[0], cols[1], "+" if start <= end else "-"].append(
+            qs, qe, start, end = map(int, cols[6:10])
+            strand = "+" if (qs <= qe) == (start <= end) else "-"
+            by_target[cols[0], cols[1], strand].append(
                 (min(start, end), max(start, end), float(cols[11]) >= 100))
     for spans in by_target.values():
         spans.sort()
@@ -81,85 +84,157 @@ def coverage(blast_file, gp_file):
     return dict(strong_missing=missing, subject50=len(found)/total if total else 0)
 
 
-def read(logs, bundle, task_name, engines):
+def verify_command(row, bundle, query):
+    from route_benchmark import arguments
+    argv = row.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(v, str) and v for v in argv):
+        raise ValueError("missing command line, remeasure with route_benchmark.py")
+    args = argparse.Namespace(bundle=bundle, threads=row["threads"], purpose=row["purpose"],
+                              blastn=argv[0], minimap2=argv[0], binary=argv[0])
+    fmt, expected = arguments(args, row["engine"], query)
+    if len(argv) != len(expected) or any(
+            Path(actual).resolve() != value.resolve() if isinstance(value, Path) else actual != value
+            for actual, value in zip(argv, expected)):
+        raise ValueError("command differs from requested route settings")
+    return fmt
+
+
+def verify_panel(row, path, fmt, truth):
+    from origin_metrics import score
     from route_benchmark import digest
+    if not path.is_file() or digest(path) != row["sha256"]:
+        raise ValueError(f"panel output changed: {path}")
+    if score(path, fmt, truth) != row["metrics"]:
+        raise ValueError(f"panel metrics differ from measured output: {path}")
+
+
+def read(logs, bundle, task_name, engines):
+    from origin_metrics import panel_counts
+    from route_benchmark import QUICK_LENGTHS, batch_sizes, blast_usage_report, cuda_budget, cuda_settings, digest
     samples = collections.defaultdict(dict)
-    quality, hashes, sources, files = {}, {}, {}, {}
+    quality, sources, files, results, panels, counts = {}, {}, {}, {}, {}, {}
     manifest_file = bundle / "bundle.json"
     info = json.loads(manifest_file.read_text())
+    grid = info.get("grid")
     bundle_id = digest(manifest_file)
     purpose = "map" if task_name == "map" else "local"
-    threads, gp_versions = set(), set()
+    threads, gp_versions, flanks = set(), set(), set()
+    executables = {}
+    reporting = blast_usage_report()
     budgets = collections.defaultdict(int)
     hardware = json.loads((bundle / "hardware.json").read_text())
     hardware_id = digest(bundle / "hardware.json")
-    if hardware["h2d_gbps"] <= 0 or hardware["free_bytes"] <= 0:
+    if (hardware.get("status") != "ok" or not hardware.get("name")
+            or any(type(hardware.get(k)) is not int for k in ("free_bytes", "total_bytes"))
+            or not 0 < hardware["free_bytes"] <= hardware["total_bytes"]
+            or any(type(hardware.get(k)) not in (int, float) or not math.isfinite(hardware[k])
+                   or hardware[k] <= 0 for k in ("h2d_gbps", "db_read_ms"))):
         raise ValueError("invalid GPU calibration")
     for log in logs:
         for line in log.read_text().splitlines():
             row = json.loads(line)
+            if grid is None:
+                grid = row.get("grid", "full")
+            if grid not in ("quick", "full", "extended") or row.get("grid", "full") != grid:
+                raise ValueError("different benchmark grids in bundle and log")
             if (row["purpose"] != purpose or row["bundle_sha256"] != bundle_id
-                    or row["reference"] != info["reference_sha256"] or row["versions"][1:] != info["versions"][1:]):
+                    or row["reference"] != info["reference_sha256"]
+                    or row["versions"][1:] != info["versions"][1:]):
                 raise ValueError("mixed purpose, reference, tool versions or index bundle")
-            task = row["split"], row["length"], row["count"]
+            if row.get("blast_usage_report") != reporting:
+                raise ValueError("missing or different BLAST_USAGE_REPORT setting, remeasure")
             engine = row["engine"]
-            key = (*task, engine)
-            if engine not in TOOLS or row["split"] not in ("train", "test"):
+            if (engine not in TOOLS or row["split"] not in ("train", "test")
+                    or (purpose == "local" and engine == "gp15")):
                 raise ValueError("unrecognized trial")
             if engine not in engines:
                 continue
-            if engine.startswith("gp") and row["backend"] != "cuda":
-                raise ValueError("only CUDA trials can calibrate GPUBLAST")
-            if engine.startswith("gp"):
+            if (any(type(row.get(k)) is not int or row[k] < 1 for k in ("threads", "length", "count"))
+                    or type(row["run"]) is not int or row["run"] < 0 or type(row["panel"]) is not bool
+                    or type(row["ms"]) not in (int, float) or not math.isfinite(row["ms"]) or row["ms"] <= 0):
+                raise ValueError("invalid shape, run number, panel flag or timing")
+            split, length, count = task = row["split"], row["length"], row["count"]
+            if grid == "quick" and (length not in QUICK_LENGTHS or not row["panel"]
+                                    or count not in batch_sizes(length, quick=True)):
+                raise ValueError("invalid quick benchmark shape")
+            key = (*task, engine)
+            stem = "-".join(map(str, task))
+            query, truth = bundle / f"{stem}.fa", bundle / f"{stem}.truth.tsv"
+            fmt = verify_command(row, bundle, query)
+            if executables.setdefault(fmt, row["argv"][0]) != row["argv"][0]:
+                raise ValueError("different executables for the same tool")
+            gp_versions.add(row["versions"][0])
+            threads.add(row["threads"])
+            if task not in sources:
+                sources[task] = digest(query), digest(truth)
+                size = panel_counts(query, truth, length, count)
+                if counts.setdefault((length, count), size) != size:
+                    raise ValueError("training and validation denominators differ")
+            if sources[task] != (row["query_sha256"], row.get("truth_sha256")):
+                raise ValueError(f"query or truth mismatch {task}")
+            metrics = row["metrics"]
+            if (metrics["n"], metrics["negative"]) != counts[length, count]:
+                raise ValueError("inconsistent positive or negative denominator")
+            if row["panel"]:
+                if not metrics["negative"] or panels.setdefault(length, count) != count:
+                    raise ValueError("missing controls or inconsistent full panel size")
+            if fmt == "gp":
+                if row.get("backend") != "cuda" or row.get("settings") != cuda_settings(engine, row["versions"][0]):
+                    raise ValueError("only matching CUDA trials can calibrate GPUBLAST")
                 if row.get("hardware_sha256") != hardware_id:
                     raise ValueError("hardware snapshot differs from GPU timings")
-                gp_versions.add(row["versions"][0])
-                memory = row["stats"]["memory"]
-                required = sum(memory[name + "_bytes"] for name in ("database","scratch","query","traceback"))
+                required = cuda_budget(row["stats"], count, row["threads"], metrics["rows"])
                 budgets[engine] = max(budgets[engine], required)
-            if hashes.setdefault(key, row["sha256"]) != row["sha256"]:
-                raise ValueError(f"output mismatch {key}")
-            if sources.setdefault(task, row["query_sha256"]) != row["query_sha256"]:
-                raise ValueError(f"query mismatch {task}")
+                flanks.add(row["stats"]["gapped_flank"])
+            elif row.get("backend") is not None or row.get("settings") or row.get("stats"):
+                raise ValueError("unexpected GPU settings on external tool")
+            trial = row["sha256"], metrics, row["panel"]
+            if results.setdefault(key, trial) != trial:
+                raise ValueError(f"output, metrics or panel mismatch {key}")
             if row["run"] in samples[key]:
                 raise ValueError("duplicate trial")
             samples[key][row["run"]] = row["ms"]
-            threads.add(row["threads"])
-            if row["panel"]:
-                quality.setdefault(task[:2], {})[engine] = row["metrics"]
-                path = log.parent / ("-".join(map(str, key)) + ".tsv")
-                if purpose == "local" and row["run"] == 0 and digest(path) != row["sha256"]:
-                    raise ValueError(f"panel output changed: {path}")
-                files[(*task[:2], engine)] = path
-    if len(threads) != 1 or len(gp_versions) != 1 or any(len(v) < 3 for v in samples.values()):
-        raise ValueError("use one thread count and at least three repeats")
+            if row["panel"] and row["run"] == 0:
+                path = log.parent / f"{stem}-{engine}.tsv"
+                verify_panel(row, path, fmt, truth)
+                quality.setdefault((split, length), {})[engine] = metrics
+                files[split, length, engine] = path
+    if (len(threads) != 1 or len(gp_versions) != 1 or len(flanks) != 1
+            or any(len(v) < 3 or set(v) != set(range(len(v))) for v in samples.values())):
+        raise ValueError("use one GPUBLAST version, flank, thread count and at least three repeats from run 0")
     shapes = sorted({k[1:3] for k in samples})
     times = {key: statistics.median(v.values()) for key, v in samples.items()}
+    # Older map logs have no k=15 trials. Once any is present, require the full grid.
+    if purpose == "map" and "gp15" not in budgets:
+        engines = tuple(engine for engine in engines if engine != "gp15")
     for length, count in shapes:
-        if sources["train", length, count] == sources["test", length, count]:
+        if (count > panels.get(length, 0)
+                or any((split, length, count, engine) not in times
+                       or engine not in quality.get((split, length), {})
+                       for split in ("train", "test") for engine in engines)):
+            raise ValueError("missing training, validation or full-panel trial")
+        if "gp15" in budgets and any(
+                len(samples[split, length, count, "gp15"]) < len(samples[split, length, count, gpu])
+                for split in ("train", "test") for gpu in ("gp11", "gp28")):
+            raise ValueError("incomplete gp15 repetitions for this mapping batch")
+        if sources["train", length, count][0] == sources["test", length, count][0]:
             raise ValueError("same queries in training and validation")
-        for split in ("train", "test"):
-            for engine in engines:
-                if times[split, length, count, engine] <= 0:
-                    raise ValueError("invalid timing")
-                q = quality[split, length][engine]
-                if min(q["n"], q["negative"]) < 1:
-                    raise ValueError("missing positive or negative controls")
     if purpose == "local":
         base, candidate = engines
         for key, group in quality.items():
             group[candidate].update(coverage(files[(*key, base)], files[(*key, candidate)]))
-    profile = dict(version=1, task=task_name, threads=threads.pop(),
+    profile = dict(version=2, task=task_name, threads=threads.pop(), grid=grid, exact_only=grid == "quick",
                    reference_sha256=info["reference_sha256"], versions=info["versions"],
                    indexes=info["files"], gp_backend="cuda", gp_version=gp_versions.pop(),
+                   blast_usage_report=reporting, gapped_flank=flanks.pop(),
                    hardware=hardware, required_bytes=dict(budgets), decisions=[])
-    return shapes, times, quality, profile
+    return shapes, times, quality, profile, engines
 
 
 def calibrate(logs, bundle, task):
     engines = {"map": TOOLS, "blastn": ("blastn", "gp11"), "megablast": ("megablast", "gp28")}[task]
     controls = engines[:4] if task == "map" else engines[:1]
-    shapes, times, quality, profile = read(logs, bundle, task, engines)
+    shapes, times, quality, profile, engines = read(logs, bundle, task, engines)
     predictions = {k: cost_model({s: times[("train", *s, k)] for s in shapes}) for k in engines}
     results = []
     for length, count in shapes:
@@ -176,29 +251,36 @@ def calibrate(logs, bundle, task):
 
         table = choice(train.get)
         lasso = choice(lambda k: predictions[k][length, count])
-        selected = table["engine"] if table and table["passed"] else None
-        # A rejected GPU timing must not inherit another batch's recommendation.
-        if task != "map" and (selected is None or test[selected] >= test[task]):
-            selected = task
-        needed = profile["required_bytes"].get(selected, 0)
-        if needed > profile["hardware"]["free_bytes"]:
-            selected = None if task == "map" else task
-        if task == "map":
-            alternatives = sorted(training & held_out & set(controls))
-            if alternatives:
-                other = min(alternatives, key=test.get)
-                if selected is None or (selected.startswith("gp") and test[other] <= test[selected]):
-                    selected = other
+        validated = training & held_out
+        alternatives = sorted(validated.intersection(controls))
+        other = min(alternatives, key=test.get, default=None)
+        # Try every GPU in training order. A validation failure rules out
+        # only that engine. Ties with any validated external favor the latter.
+        selected = other if task == "map" else task
+        if table and table["passed"] and table["engine"] in controls:
+            selected = table["engine"]
+        elif task == "map" or other is not None:
+            for gpu in sorted(validated.difference(controls), key=lambda k: (train[k], k)):
+                if profile["required_bytes"][gpu] > profile["hardware"]["free_bytes"]:
+                    continue
+                if all(data[gpu] < data[k] for data in (train, test) for k in alternatives):
+                    selected = gpu
+                    break
         needed = profile["required_bytes"].get(selected, 0)
         decision = dict(length=length, count=count, engine=selected, required_bytes=needed)
-        comparisons = set(controls) & training & held_out
-        if selected and selected.startswith("gp") and comparisons:
-            decision["advantage_ms"] = max(0, min(data[k] - data[selected]
-                                                   for data in (train, test) for k in comparisons))
+        if profile["exact_only"]:
+            sizes = [len(line) for split in ("train", "test")
+                     for line in (bundle / f"{split}-{length}-{count}.fa").read_bytes().splitlines()[1::2]]
+            decision.update(min_length=min(sizes), max_length=max(sizes))
+        if selected and selected.startswith("gp"):
+            decision["fallback_engine"] = other
+            if other is not None:
+                decision["advantage_ms"] = min(data[k] - data[selected]
+                                               for data in (train, test) for k in alternatives)
         profile["decisions"].append(decision)
         results.append(dict(length=length, count=count, table=table, lasso=lasso,
                             train_eligible=sorted(training), test_eligible=sorted(held_out),
-                            selected=selected, train_ms=train, test_ms=test))
+                            selected=selected, fastest_external=other, train_ms=train, test_ms=test))
     return profile, dict(comparison=results, quality={f"{s}-{l}": v for (s, l), v in quality.items()})
 
 

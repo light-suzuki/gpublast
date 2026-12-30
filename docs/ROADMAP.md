@@ -1,5 +1,8 @@
 # GPUBLAST roadmap — source status, 2026-12-26 (0.7 development)
 
+This is the historical 0.7 plan. See the [current command table](../README.md),
+[scope](SCOPE.md) and [validation results](PERFORMANCE_0_9.md) for 0.9.
+
 Checked items describe source-level work. Release validation remains separate.
 The [TAIR10](BENCHMARK_TAIR10_20261129.md) and [pea](BENCHMARK_PEA_20261129.md)
 records cover WSL2 with an RTX 5060 Ti (sm_120). See the current

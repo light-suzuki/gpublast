@@ -1,4 +1,4 @@
-use super::{db, fasta, primer, search, Backend, Cli, Command, Patterns, PrimerSet};
+use super::{db, fasta, primer, search, Backend, Cli, Command, Patterns};
 use anyhow::{bail, Result};
 use clap::{Parser, ValueEnum};
 use serde::Deserialize;
@@ -113,12 +113,7 @@ fn request(args: &Args, session: &mut search::Session<'_>, line: &[u8]) -> Resul
                 bail!("one resident database only; file outputs and annotations are unsupported");
             }
             let (site, rules) = super::primer_rules(&p)?;
-            let enzymes = p
-                .enzyme
-                .iter()
-                .map(|e| primer::Enzyme::parse(e))
-                .collect::<Result<Vec<_>>>()?;
-            let set = PrimerSet::read(&p.primers, &enzymes)?;
+            let set = p.read_primers()?;
             let patterns = Patterns::new(&set.primers, site)?;
             let label = args.db.file_name().and_then(|s| s.to_str()).unwrap_or("db");
             let label = label.strip_suffix(".gpudb").unwrap_or(label);

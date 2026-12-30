@@ -56,6 +56,13 @@ pub enum Mode {
 /// truncated long diverged repeat alignments.
 pub const DEFAULT_GAPPED_X_DROP: i64 = 200;
 
+/// Keep the previous minimum flank for custom DP limits. The default budget
+/// admits 16 KiB on both sides at band 32, including row zero.
+pub fn default_gapped_flank(band: usize, max_cells: usize) -> usize {
+    let width = band.saturating_mul(2).saturating_add(1);
+    (max_cells / width).saturating_sub(1).clamp(2048, 16_384)
+}
+
 /// Default minimum ungapped HSP score that starts a gapped extension. Only
 /// affects word sizes below 15 (a 15-mer seed already scores 30). On TAIR10
 /// with word size 11 it removed 97% of gapped extensions and kept 99.5% of
@@ -126,7 +133,7 @@ impl Default for Options {
             scoring: Scoring::default(),
             gapped: GappedOptions {
                 band: 32,
-                flank: 2048,
+                flank: default_gapped_flank(32, 2_000_000),
                 max_cells: 2_000_000,
                 x_drop: Some(DEFAULT_GAPPED_X_DROP),
             },
@@ -221,6 +228,7 @@ pub struct QueryTruncation {
 #[derive(Debug, Serialize)]
 pub struct Stats {
     pub query_count: usize,
+    pub gapped_flank: usize,
     pub query_lowercase_bases: Option<usize>,
     pub query_dust_bases: Option<usize>,
     pub subject_masked_bases: Option<u64>,
@@ -392,20 +400,27 @@ impl Context<'_> {
     fn candidate(&self, mut a: Alignment, seed: &Seed) -> Option<Candidate> {
         let oriented = &self.index.oriented[seed.oriented];
         let query_len = self.queries[oriented.query].sequence.len();
-        let matches = a.ops.iter().filter(|&&b| b == b'=').count();
         if a.score < self.options.min_score
-            || percent(matches, a.ops.len()) < self.options.min_identity
             || percent(a.q1 - a.q0, query_len) < self.options.min_coverage
         {
             return None;
         }
-        let mismatch = a.ops.iter().filter(|&&b| b == b'X').count();
-        let gapopen = a
-            .ops
-            .iter()
-            .enumerate()
-            .filter(|&(i, &op)| (op == b'I' || op == b'D') && (i == 0 || a.ops[i - 1] != op))
-            .count();
+        let matches = a.ops.iter().filter(|&&b| b == b'=').count();
+        if percent(matches, a.ops.len()) < self.options.min_identity {
+            return None;
+        }
+        let (mismatch, gapopen) = if is_gapless(&a) {
+            (a.ops.len() - matches, 0)
+        } else {
+            let mismatch = a.ops.iter().filter(|&&b| b == b'X').count();
+            let gapopen = a
+                .ops
+                .iter()
+                .enumerate()
+                .filter(|&(i, &op)| (op == b'I' || op == b'D') && (i == 0 || a.ops[i - 1] != op))
+                .count();
+            (mismatch, gapopen)
+        };
         let (qstart, qend, sstart, send) = if oriented.reverse {
             a.ops.reverse();
             (query_len - a.q1 + 1, query_len - a.q0, a.s1, a.s0 + 1)
@@ -518,21 +533,29 @@ struct Region {
     dmax: i128,
 }
 
+// Only I and D consume a position from just one of the two sequences.
+fn is_gapless(a: &Alignment) -> bool {
+    a.q1 - a.q0 == a.ops.len() && a.s1 - a.s0 == a.ops.len() as u64
+}
+
 impl Region {
     fn of(a: &Alignment) -> Self {
-        let (mut q, mut s) = (a.q0 as i128, i128::from(a.s0));
-        let (mut dmin, mut dmax) = (s - q, s - q);
-        for &op in &a.ops {
-            match op {
-                b'I' => q += 1,
-                b'D' => s += 1,
-                _ => {
-                    q += 1;
-                    s += 1;
+        let mut d = i128::from(a.s0) - a.q0 as i128;
+        let (mut dmin, mut dmax) = (d, d);
+        if !is_gapless(a) {
+            for &op in &a.ops {
+                match op {
+                    b'I' => {
+                        d -= 1;
+                        dmin = dmin.min(d);
+                    }
+                    b'D' => {
+                        d += 1;
+                        dmax = dmax.max(d);
+                    }
+                    _ => {}
                 }
             }
-            dmin = dmin.min(s - q);
-            dmax = dmax.max(s - q);
         }
         Self {
             q0: a.q0,
@@ -713,7 +736,7 @@ const WAVE_ITEMS: usize = 1 << 15;
 /// Speculation depth per group, at most.
 const MAX_DEPTH: usize = 1 << 12;
 /// Seeds per wave, at least, while enough remain.
-const MIN_WAVE: usize = 256;
+const MIN_WAVE: usize = 2048;
 
 struct WaveGroup<S> {
     seeds: Range<usize>,
@@ -1014,36 +1037,56 @@ fn prepare(ctx: &Context, seeds: Vec<Seed>) -> Prepared {
 /// seeds in pass 2 order.
 fn anchors(ctx: &Context, seeds: &[Seed]) -> Vec<Seed> {
     debug_assert!(seeds.is_sorted_by_key(|s| (diagonal(s), s.q0)));
-    let k = ctx.index.k;
-    let mut anchors: Vec<Anchor> = seeds
+    let anchors = seeds
         .par_chunk_by(|a, b| diagonal(a) == diagonal(b))
         .flat_map_iter(|group| {
-            let mut covered_end: Option<usize> = None;
             let mut out = Vec::new();
-            for seed in group {
-                if covered_end.is_some_and(|end| seed.q0 + k <= end) {
-                    continue;
-                }
-                let a = align::ungapped(
-                    ctx.db,
-                    &ctx.index.oriented[seed.oriented].bases,
-                    *seed,
-                    k,
-                    ctx.options.scoring,
-                );
-                // A gapped extension from this anchor reaches at most `flank`
-                // past the seed; later seeds beyond that stay anchors.
-                covered_end = Some(a.q1.min(seed.q0 + k + ctx.options.gapped.flank));
-                if a.score >= ctx.options.gapped_trigger {
-                    out.push(Anchor {
-                        seed: *seed,
-                        score: a.score,
-                    });
-                }
-            }
+            append_diagonal(ctx, group.iter().copied(), &mut out);
             out
         })
         .collect();
+    order_anchors(anchors)
+}
+
+fn compact_anchors(ctx: &Context, packed: &[(usize, Vec<seed::CompactSeed>)]) -> Vec<Seed> {
+    let anchors = packed
+        .par_iter()
+        .flat_map(|(o, items)| {
+            items
+                .par_chunk_by(seed::CompactSeed::same_diagonal)
+                .fold(Vec::new, move |mut out, group| {
+                    append_diagonal(ctx, group.iter().map(|item| item.unpack(*o)), &mut out);
+                    out
+                })
+                .flatten_iter()
+        })
+        .collect();
+    order_anchors(anchors)
+}
+
+fn append_diagonal(ctx: &Context, group: impl Iterator<Item = Seed>, out: &mut Vec<Anchor>) {
+    let k = ctx.index.k;
+    let mut covered_end = 0;
+    for seed in group {
+        if seed.q0 + k <= covered_end {
+            continue;
+        }
+        let (_, q1, score) = align::ungapped_bounds(
+            ctx.db,
+            &ctx.index.oriented[seed.oriented].bases,
+            seed,
+            k,
+            ctx.options.scoring,
+        );
+        // Even an HSP below the trigger suppresses later seeds up to the flank.
+        covered_end = q1.min((seed.q0 + k).saturating_add(ctx.options.gapped.flank));
+        if score >= ctx.options.gapped_trigger {
+            out.push(Anchor { seed, score });
+        }
+    }
+}
+
+fn order_anchors(mut anchors: Vec<Anchor>) -> Vec<Seed> {
     anchors.par_sort_unstable_by_key(|a| {
         (
             pair_key(&a.seed),
@@ -1263,7 +1306,13 @@ fn wave_dp(options: &Options, device_dp: bool) -> bool {
 
 #[cfg(feature = "cuda")]
 fn dp_max_width(options: &Options) -> usize {
-    (2 * options.gapped.band.min(options.gapped.flank) + 1).min(crate::cuda::DP_MAX_WIDTH)
+    (2 * options
+        .gapped
+        .band
+        .min(options.gapped.flank)
+        .min(crate::cuda::DP_MAX_WIDTH)
+        + 1)
+    .min(crate::cuda::DP_MAX_WIDTH)
 }
 
 #[cfg(feature = "cuda")]
@@ -1439,7 +1488,9 @@ impl<'db> Session<'db> {
             self.scanner = None;
         }
         // The retained search buffers share the same packed database.
-        plan.database_bytes = plan.database_bytes.saturating_add(tile as u64 * 16 + 4);
+        plan.database_bytes = plan
+            .database_bytes
+            .saturating_add(crate::memory::scan_scratch_bytes(tile));
         plan.reused = self.scanner.is_some();
         plan.admit()?;
         let gpu = match self.scanner.take() {
@@ -1502,6 +1553,7 @@ fn run_inner(
         options.strand,
         options.mask_lowercase,
         dust.as_deref(),
+        !matches!(options.backend, Backend::Cuda),
     )?;
     drop(dust);
     let (seed_mask, subject_masked_bases) = if options.mask_subject_lowercase {
@@ -1539,6 +1591,22 @@ fn run_inner(
     );
     if options.mask_subject_lowercase {
         memory.database_bytes += db.ambiguity.len() as u64;
+    }
+    #[cfg(feature = "cuda")]
+    if memory.traceback_bytes > 0
+        && options.gapped.max_cells > crate::cuda::DP_TRACE_TARGET
+        && index.oriented.iter().any(|o| {
+            o.bases
+                .len()
+                .saturating_sub(options.word_size)
+                .min(options.gapped.flank)
+                .saturating_add(1)
+                .saturating_mul(dp_max_width(options))
+                > crate::cuda::DP_TRACE_TARGET
+        })
+    {
+        // A single exceptional side can consume the entire trace allowance.
+        memory.traceback_bytes += crate::cuda::DP_AUX_BYTES as u64;
     }
     #[cfg(feature = "cuda")]
     let key = (
@@ -1633,7 +1701,11 @@ fn run_inner(
     let raw = scan_cpu(&mut index, &mut masking)?;
     // Seeds are generated per oriented query from the matches grouped by
     // word, already in extension order, a bounded number at a time.
-    let matches = seed::Matches::new(index.keys.len(), &raw);
+    let matches = if matches!(options.backend, Backend::Cuda) {
+        seed::Matches::for_expansion(index.keys.len(), &raw)
+    } else {
+        seed::Matches::new(index.keys.len(), &raw)
+    };
     drop(raw);
     let query_words = seed::QueryWords::new(&index);
     let per_query = query_words.seed_counts(&matches);
@@ -1649,8 +1721,8 @@ fn run_inner(
         .enumerate()
         .find(|(_, n)| **n > options.seed_batch)
     {
-        bail!("query {} needs {n} seeds on one strand ({} bytes of seed records); --seed-batch is {}. Increase --seed-batch only if memory permits or split the input; no partial output",
-            index.oriented[i].query + 1, n.saturating_mul(std::mem::size_of::<Seed>()), options.seed_batch);
+        return Err(seed::SeedLimit(format!("query {} needs {n} seeds on one strand ({} bytes of seed records); --seed-batch is {}. Increase --seed-batch only if memory permits or split the input; no partial output",
+            index.oriented[i].query + 1, n.saturating_mul(std::mem::size_of::<Seed>()), options.seed_batch)).into());
     }
     let batches = seed_batches(&per_query, options.seed_batch);
     let largest_seed_batch = batches
@@ -1658,9 +1730,25 @@ fn run_inner(
         .map(|r| per_query[r.clone()].iter().sum::<usize>())
         .max()
         .unwrap_or(0);
-    let estimated_seed_buffer_bytes = largest_seed_batch
-        .saturating_mul(batches.len().min(2))
-        .saturating_mul(std::mem::size_of::<Seed>());
+    let prefilter = matches!(options.mode, Mode::Gapped) && !options.keep_contained;
+    let estimated_seed_buffer_bytes = batches
+        .iter()
+        .map(|r| {
+            let sizes = &per_query[r.clone()];
+            let count = sizes.iter().sum::<usize>();
+            if prefilter && query_words.can_compact(&matches, sizes) {
+                let groups = sizes.iter().filter(|&&n| n != 0).count();
+                let group_bytes = std::mem::size_of::<(usize, Vec<seed::CompactSeed>)>();
+                count
+                    .saturating_mul(std::mem::size_of::<seed::CompactSeed>())
+                    .saturating_add(groups.saturating_mul(group_bytes))
+            } else {
+                count.saturating_mul(std::mem::size_of::<Seed>())
+            }
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_mul(batches.len().min(2));
     let mut seed_seconds = start.elapsed().as_secs_f64();
     let start = Instant::now();
     let ctx = Context {
@@ -1676,6 +1764,15 @@ fn run_inner(
     // generation delays extension: it counts as seeding.
     let prep = |range: Range<usize>| {
         let t = Instant::now();
+        if prefilter {
+            if let Some(packed) = query_words.compact_seeds(&matches, &per_query, range.clone()) {
+                let generation = t.elapsed().as_secs_f64();
+                return (
+                    Prepared::Anchors(compact_anchors(&ctx, &packed)),
+                    generation,
+                );
+            }
+        }
         let seeds = query_words.seeds(&matches, &per_query, range);
         let generation = t.elapsed().as_secs_f64();
         (prepare(&ctx, seeds), generation)
@@ -1921,6 +2018,7 @@ fn run_inner(
     }
     let stats = Stats {
         query_count: queries.len(),
+        gapped_flank: options.gapped.flank,
         query_lowercase_bases,
         query_dust_bases,
         subject_masked_bases,
