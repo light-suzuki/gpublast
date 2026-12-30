@@ -48,6 +48,18 @@ def fasta(lines):
     return sequences
 
 
+def blast_database(prefix):
+    # BLAST+ parses -db as a list even when passed a single subprocess argument.
+    return f'"{prefix}"' if any(c.isspace() for c in str(prefix)) else prefix
+
+
+def verify_blast_database(executable, prefix, reference):
+    command = [executable, "-db", blast_database(prefix), "-dbtype", "nucl", "-entry", "all"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
+        matches = fasta(proc.stdout) == reference
+    require(proc.returncode == 0 and matches, "BLAST database differs from TAIR10")
+
+
 def verify_inputs(args):
     raw = args.panel.read_text(encoding="utf-8").encode()
     require(hashlib.sha256(raw).hexdigest() == PANEL_SHA256, "wrong PrimerBLAST-OSS panel")
@@ -55,10 +67,7 @@ def verify_inputs(args):
     with args.reference.open("rb") as handle:
         genome = fasta(handle)
     if "blastn-short" in args.engines:
-        cmd = [args.blastdbcmd, "-db", args.bundle / "nuc", "-entry", "all"]
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
-            matches = fasta(proc.stdout) == genome
-        require(proc.returncode == 0 and matches, "BLAST database differs from TAIR10")
+        verify_blast_database(args.blastdbcmd, args.bundle / "nuc", genome)
     genome = {name: bytes(seq).translate(MASK) for name, seq in genome.items()}
     if set(args.engines) - {"blastn-short"}:
         with tempfile.TemporaryDirectory(dir=args.out) as tmp:
@@ -113,7 +122,8 @@ def command(args, folder, run, engine):
         return [args.binary, "blastn-short", "--primerblast-oss", "--outfmt", "primerblast-oss",
                 "-q", "-", "-d", gp, "-t", str(args.threads), "-k", "7", "-N", "5000",
                 "-e", "30000", "--max-hits", "8000000", "--stats", run / "gpu.json"]
-    return [args.blastn, "-task", "blastn-short", "-db", args.bundle / "nuc", "-query", "-",
+    return [args.blastn, "-task", "blastn-short", "-db", blast_database(args.bundle / "nuc"),
+            "-query", "-",
             "-outfmt", OUTFMT, "-word_size", "7", "-evalue", "30000.0",
             "-max_target_seqs", "5000", "-dust", "no", "-reward", "1", "-penalty", "-1",
             "-gapopen", "5", "-gapextend", "2", "-soft_masking", "false",

@@ -53,7 +53,7 @@ negative controls, ties, and coverage of BLAST+ local matches. A full
 local-search decision can reject a faster CUDA run when even one native
 match of at least 100 bits is missing by the overlap criterion.
 
-### Quick calibration on the same workstation
+### Quick calibration on the same workstation in 0.9.0-alpha.1
 
 The [TAIR10 reference](ROUTING_MEASUREMENTS.md#workload) contains
 119,667,750 bases. Both systems built local indexes and tested 132
@@ -116,6 +116,33 @@ gpublast search --db measured/gp --query measured/test-1000-105.fa \
   --min-coverage 80 --gapped-flank 4096 --max-seeds 200000000 \
   --max-hits 1000000 > results.tsv
 ```
+
+### Short reads with concentrated differences in 0.9.0-alpha.2
+
+Word size 15 can miss a 150-base alignment when its longest exact match
+is shorter than 15 bases. We compared five additional TAIR10 panels using
+the same `map` coverage condition. Each contained 160 positive reads from
+the usual five substitution tiers and 16 random controls. The seed inputs
+to `audit_route.py` were 1701, 2411, 9751, 13307 and 33313. No random
+control produced a reported placement in the following three searches.
+
+| Search | Origin found at any rank | Origin tied for first or better | Only correct locus at the top |
+| --- | ---: | ---: | ---: |
+| blastn | 798 / 800 | 797 / 800 | 775 / 800 |
+| CUDA word 11 | 800 / 800 | 799 / 800 | 777 / 800 |
+| CUDA word 15 | 797 / 800 | 796 / 800 | 774 / 800 |
+
+For three reads that blastn placed correctly and word 15 missed, the
+longest exact runs within the source intervals measured 14, 14 and 12
+bases. These data motivated an extra check in the benchmark. Use other
+seeds to assess a finished profile on unseen inputs.
+
+The new check uses fresh origins and the 10% substitution tier with three
+indel events. In the extended TAIR10 run, blastn and CUDA word 11 each
+placed 159 of the 160 positives at the top. Word 15 placed 156 and
+failed this check. The benchmark selects among surviving engines using
+the timings on the two original mixed panels. It adds no search pass
+to the per-file router. See [selection rules](ROUTING.md#what-the-measurements-mean).
 
 ### Direct mapping on TAIR10
 
@@ -227,8 +254,10 @@ separate. See [PrimerBLAST-OSS 0.4.0](https://github.com/light-suzuki/primerblas
 The first pair in the public TAIR10 panel was checked with
 `--input-orientation auto` and 24 threads in PrimerBLAST-OSS 0.4.0.
 The default check took 100.9 s in one run. With `--cuda-realign` and
-`--blast-processes 8`, the median of three runs was 4.60 s. This combines
-BLAST+ process parallelism with CUDA fitting. The complete JSON and product
+`--blast-processes 8`, the median of three runs was 4.60 s. Four unique
+input queries used four BLAST+ processes with six threads apiece. Eight
+is the process limit. The time includes both BLAST+ process parallelism
+and CUDA fitting. The complete JSON and product
 FASTA were byte-identical. One product was reported for the supplied pair
 and none for the three alternatives. All four hypotheses retained the
 `truncated_or_repeat_limited` warning. Equal outputs do not establish
@@ -254,3 +283,22 @@ and products in each comparison. All 80 primers in the 40-pair trial had
 high-copy warnings. The results describe the candidates retrieved under
 these limits. The [reproduction instructions](PRIMER_FIT_CASE.md) include
 the input checks, timers and a single-process control.
+
+### BLAST+ process count with CUDA fitting
+
+The follow-up below used the same inputs, 24 BLAST+ threads and one
+fresh run per cell, with the order shuffled. Each run produced identical
+site records, statistics and product candidates to the corresponding
+default run above. The same search limits and warnings apply.
+
+| Pairs | 1 process | 2 | 4 | 6 | 8 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4.80 s | 3.07 s | – | – | – |
+| 5 | 19.77 s | 10.49 s | 8.49 s | 7.64 s | 7.67 s |
+| 40 | 162.73 s | 80.75 s | 63.86 s | 58.61 s | 56.63 s |
+
+For the 40 pairs, switching to the CUDA-assisted implementation with
+one BLAST+ process reduced wall time by a factor of 5.09. Splitting the
+same BLAST+ budget across eight processes gave another factor of 2.87.
+The first factor includes differences in handling candidate windows.
+These timings cannot isolate the GPU kernel alone.

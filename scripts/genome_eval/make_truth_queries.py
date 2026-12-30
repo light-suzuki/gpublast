@@ -39,6 +39,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("genome"); ap.add_argument("out")
 ap.add_argument("--n", type=int, default=200); ap.add_argument("--len", type=int, default=1000)
 ap.add_argument("--seed", type=int, default=1)
+ap.add_argument("--noisy", action="store_true", help="sample only the 10% substitution tier with three indels")
 a = ap.parse_args()
 rng = random.Random(a.seed)
 g = read_fasta(a.genome)
@@ -61,7 +62,7 @@ with open(a.out + ".fa", "w") as fq, open(a.out + ".truth.tsv", "w") as ft:
         frag = g[c][st:st + a.len]
         if any(base not in "ACGT" for base in frag):
             continue
-        sub, nin = tiers[i % len(tiers)]
+        sub, nin = tiers[-1] if a.noisy else tiers[i % len(tiers)]
         strand = "+" if rng.random() < 0.5 else "-"
         q = frag if strand == "+" else frag.translate(COMP)[::-1]
         q = mutate(q, sub, nin, rng)

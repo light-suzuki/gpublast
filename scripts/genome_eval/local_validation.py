@@ -1,4 +1,4 @@
-"""Check preliminary local-search choices on fresh origins before publishing profiles."""
+"""Check preliminary search choices on fresh origins before publishing profiles."""
 from collections import defaultdict
 import statistics
 import subprocess
@@ -6,8 +6,8 @@ import sys
 import time
 from types import SimpleNamespace
 
-from calibrate_route import coverage, eligible
-from origin_metrics import score
+from calibrate_route import coverage, eligible, measured_choice
+from origin_metrics import panel_counts, score
 from route_benchmark import (EXTENDED_LENGTHS, QUICK_LENGTHS, arguments, cuda_budget,
                              cuda_report, digest, generate)
 
@@ -15,19 +15,32 @@ from route_benchmark import (EXTENDED_LENGTHS, QUICK_LENGTHS, arguments, cuda_bu
 SEEDS = (3101, 4337, 5519, 6733, 7877)
 
 
-def check_panel(reference, folder, settings, profile, length, seed, gpu):
-    task = profile["task"]
+def verification_inputs(reference, folder, profile, length, seed, *, noisy=False):
     positives = (QUICK_LENGTHS if profile["exact_only"] else EXTENDED_LENGTHS)[length]
     count = positives + max(4, positives // 10)
-    prefix = folder / f"{length}-{seed}"
-    query, truth = generate(reference, prefix, positives, length, seed)
+    query, truth = generate(reference, folder / f"{length}-{seed}", positives, length, seed, noisy=noisy)
+    if panel_counts(query, truth, length, count) != (positives, count - positives):
+        raise ValueError("unexpected verification panel composition")
+    inputs = dict(length=length, seed=seed, generator_seed=seed + length, noisy=noisy,
+                  count=count, query_sha256=digest(query), truth_sha256=digest(truth))
+    return query, truth, inputs
+
+
+def check_inputs(query, truth, inputs):
+    if (digest(query), digest(truth)) != (inputs["query_sha256"], inputs["truth_sha256"]):
+        raise ValueError("verification queries or origins changed during search")
+
+
+def check_panel(reference, folder, settings, profile, length, seed, gpu):
+    task = profile["task"]
+    query, truth, inputs = verification_inputs(reference, folder, profile, length, seed)
     paths, metrics, elapsed, hashes = {}, {}, {}, {}
     engines = [task, gpu]
     if SEEDS.index(seed) % 2:
         engines.reverse()
     for engine in engines:
         fmt, cmd = arguments(settings, engine, query)
-        dest = folder / f"{prefix.name}-{engine}.tsv"
+        dest = folder / f"{query.stem}-{engine}.tsv"
         paths[engine] = dest
         with dest.open("xb") as out:
             before = time.perf_counter_ns()
@@ -39,12 +52,12 @@ def check_panel(reference, folder, settings, profile, length, seed, gpu):
             if stats.get("gapped_flank") != profile["gapped_flank"]:
                 raise ValueError("unexpected gapped flank in local verification")
         metrics[engine] = score(dest, fmt, truth)
-    record = dict(length=length, seed=seed, count=count, query_sha256=digest(query),
-                  truth_sha256=digest(truth), output_sha256=hashes, metrics=metrics,
+    check_inputs(query, truth, inputs)
+    record = dict(**inputs, output_sha256=hashes, metrics=metrics,
                   ms=elapsed, required_bytes=0, passed=False)
     if stats.get("truncated") or stats.get("truncated_queries"):
         return dict(record, reason="truncated")
-    required = cuda_budget(stats, count, settings.threads, metrics[gpu]["rows"])
+    required = cuda_budget(stats, inputs["count"], settings.threads, metrics[gpu]["rows"])
     record["required_bytes"] = required
     if required > profile["hardware"]["free_bytes"]:
         return dict(record, reason="insufficient_vram")
@@ -107,3 +120,71 @@ def verify_local(reference, bundle, binary, blastn, profile, report):
     if digest(reference) != profile["reference_sha256"]:
         raise ValueError("reference changed during local verification")
     return trials
+
+
+# Keep this independent of both timing splits and audit_route.py's default seed.
+SHORT_SEED = 4099
+
+
+def verify_short_map(reference, bundle, binary, tools, profile, report):
+    """Challenge short placements with the noisiest tier before committing a profile."""
+    length = 150
+    rows = [(row, entry) for row, entry in zip(profile["decisions"], report["comparison"], strict=True)
+            if row["length"] == length]
+    if not any(row["engine"] not in (None, "blastn") for row, _ in rows):
+        return 0
+    if digest(reference) != profile["reference_sha256"]:
+        raise ValueError("reference changed before short read verification")
+    folder = bundle / "checks-map"
+    folder.mkdir()
+    query, truth, inputs = verification_inputs(reference, folder, profile, length, SHORT_SEED, noisy=True)
+    settings = SimpleNamespace(binary=binary, blastn=tools["blastn"], minimap2=tools["minimap2"],
+                               threads=profile["threads"], bundle=bundle, purpose="map")
+    controls = ("blastn", "megablast", "sr", "map-ont")
+    candidates = set().union(*(set(entry["train_eligible"]) & set(entry["test_eligible"])
+                               for _, entry in rows))
+    metrics, elapsed, hashes, rejected, budgets = {}, {}, {}, {}, {}
+    for engine in (*controls, *sorted(candidates.difference(controls))):
+        fmt, cmd = arguments(settings, engine, query)
+        path = folder / f"{query.stem}-{engine}.tsv"
+        with path.open("xb") as output:
+            before = time.perf_counter_ns()
+            child = subprocess.run(cmd, stdout=output, stderr=subprocess.PIPE, timeout=600, check=True)
+            elapsed[engine] = (time.perf_counter_ns() - before) / 1e6
+        hashes[engine] = digest(path)
+        metrics[engine] = score(path, fmt, truth)
+        if fmt != "gp":
+            continue
+        stats, _ = cuda_report(child.stderr, engine, profile["gp_version"])
+        if stats.get("gapped_flank") != profile["gapped_flank"]:
+            raise ValueError("unexpected gapped flank in map verification")
+        if stats.get("truncated") or stats.get("truncated_queries"):
+            rejected[engine] = "truncated"
+            continue
+        needed = cuda_budget(stats, inputs["count"], settings.threads, metrics[engine]["rows"])
+        budgets[engine] = needed
+        if needed > profile["hardware"]["free_bytes"]:
+            rejected[engine] = "insufficient_vram"
+    check_inputs(query, truth, inputs)
+    if digest(reference) != profile["reference_sha256"]:
+        raise ValueError("reference changed during short read verification")
+    passed = eligible(metrics, controls).difference(rejected)
+    for engine, needed in budgets.items():
+        if engine in passed:
+            profile["required_bytes"][engine] = max(profile["required_bytes"][engine], needed)
+    for engine in metrics.keys() - passed:
+        rejected.setdefault(engine, "quality")
+    for row, entry in rows:
+        if (row["length"], row["count"], row["engine"]) != (entry["length"], entry["count"], entry["selected"]):
+            raise ValueError("inconsistent map decision")
+        original = row["engine"]
+        decision = measured_choice(profile, controls, entry, passed)
+        if decision["engine"] != original:
+            entry.update(provisional=original, rejection=rejected.get(original, "reselected"))
+        row.pop("advantage_ms", None)
+        row.pop("fallback_engine", None)
+        row.update(decision)
+    report["short_read_check"] = dict(**inputs, output_sha256=hashes, metrics=metrics, ms=elapsed,
+                                      required_bytes=budgets, eligible=sorted(passed), rejected=rejected)
+    print(f"map {length} bp: noisy panel, eligible {sorted(passed)}", file=sys.stderr)
+    return len(metrics)

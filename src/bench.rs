@@ -32,7 +32,7 @@ pub(super) struct Args {
     /// Add intermediate batch sizes and 10 kb panels to the full grid.
     #[arg(long)]
     extended: bool,
-    /// Path to Python 3.10+ if automatic discovery fails.
+    /// Path to Python 3.10+ if automatic discovery fails. Genome calibration needs 64-bit Python.
     #[arg(long)]
     python: Option<PathBuf>,
 }
@@ -54,7 +54,7 @@ const SOURCES: &[(&str, &[u8])] = scripts![
     "calibrate_protein.py",
 ];
 
-fn python_program(explicit: Option<&Path>) -> Result<Command> {
+fn python_program(explicit: Option<&Path>, genome: bool) -> Result<Command> {
     let paths = if let Some(path) = explicit {
         vec![std::path::absolute(path)?]
     } else {
@@ -69,28 +69,42 @@ fn python_program(explicit: Option<&Path>) -> Result<Command> {
             .collect()
     };
     for path in paths.into_iter().filter(|p| p.is_file()) {
-        let mut cmd = Command::new(&path);
-        if cfg!(windows) && path.file_name().is_some_and(|n| n == "py.exe") {
-            cmd.arg("-3");
-        }
-        cmd.args(["-B", "-E", "-s", "-S", "-X", "utf8"])
-            .env_remove("PYTHONPATH")
-            .env_remove("PYTHONHOME")
-            .env("PYTHONNOUSERSITE", "1")
-            .env("PYTHONDONTWRITEBYTECODE", "1");
-        let check = Command::new(&path)
-            .args(cmd.get_args())
-            .args([
-                "-I",
-                "-c",
-                "import sys; sys.exit(sys.version_info < (3, 10))",
-            ])
-            .output();
-        if check.is_ok_and(|out| out.status.success()) {
+        let launcher = cfg!(windows) && path.file_name().is_some_and(|n| n == "py.exe");
+        if let Some(cmd) = probe_python(&path, launcher.then_some("-3"), genome) {
             return Ok(cmd);
         }
+        if genome && launcher {
+            if let Some(cmd) = probe_python(&path, Some("-3-64"), genome) {
+                return Ok(cmd);
+            }
+        }
     }
-    bail!("bench needs Python 3.10+ on PATH or --python PATH. Install BLAST+ and, for genome calibration, minimap2.")
+    let required = if genome { "64-bit Python" } else { "Python" };
+    bail!("bench needs {required} 3.10+ on PATH or --python PATH. Install BLAST+ and, for genome calibration, minimap2.")
+}
+
+fn probe_python(path: &Path, launcher_arg: Option<&str>, genome: bool) -> Option<Command> {
+    let mut cmd = Command::new(path);
+    cmd.args(launcher_arg)
+        .args(["-B", "-E", "-s", "-S", "-X", "utf8"])
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONHOME")
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+    let check = if genome {
+        // Match the CUDA driver pointer size check in hardware.py.
+        "import ctypes as ct, sys; sys.exit(sys.version_info < (3, 10) or ct.sizeof(ct.c_void_p) != 8)"
+    } else {
+        "import sys; sys.exit(sys.version_info < (3, 10))"
+    };
+    Command::new(path)
+        .args(cmd.get_args())
+        .args(["-I", "-c", check])
+        .output()
+        .ok()?
+        .status
+        .success()
+        .then_some(cmd)
 }
 
 fn command_args(cmd: &mut Command, dir: &Path, binary: &Path, args: &Args) -> Result<()> {
@@ -141,7 +155,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         "{} already exists. Use a new -o directory.",
         args.out.display()
     );
-    let mut cmd = python_program(args.python.as_deref())?;
+    let mut cmd = python_program(args.python.as_deref(), args.task.is_none())?;
     let dir = tempfile::Builder::new()
         .prefix("gpublast-bench-")
         .tempdir()?;

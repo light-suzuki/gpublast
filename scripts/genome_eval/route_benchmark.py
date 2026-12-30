@@ -92,10 +92,10 @@ def versions_of(a):
             for x, flag in zip(engines, ("--version", "-version", "--version"))]
 
 
-def generate(reference, prefix, count, length, seed):
+def generate(reference, prefix, count, length, seed, *, noisy=False):
     subprocess.run([sys.executable, "-X", "utf8", HERE / "make_truth_queries.py",
                     reference, prefix, "--n", str(count), "--len", str(length),
-                    "--seed", str(seed + length)], check=True, timeout=600)
+                    "--seed", str(seed + length), *(["--noisy"] if noisy else [])], check=True, timeout=600)
     query = prefix.with_suffix(".fa")
     truth = prefix.with_suffix(".truth.tsv")
     rng = random.Random(seed + length)

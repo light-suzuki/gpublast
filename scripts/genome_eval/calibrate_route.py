@@ -231,6 +231,38 @@ def read(logs, bundle, task_name, engines):
     return shapes, times, quality, profile, engines
 
 
+def measured_choice(profile, controls, entry, allowed=None):
+    """Use both timing splits, including after an independent accuracy check."""
+    task = profile["task"]
+    train, test, table = entry["train_ms"], entry["test_ms"], entry["table"]
+    validated = set(entry["train_eligible"]).intersection(entry["test_eligible"])
+    if allowed is not None:
+        validated.intersection_update(allowed)
+    alternatives = sorted(validated.intersection(controls))
+    other = min(alternatives, key=test.get, default=None)
+    # Try every GPU in training order. A validation failure rules out
+    # only that engine. Ties with any validated external favor the latter.
+    selected = other if task == "map" else task
+    if table and table["passed"] and table["engine"] in alternatives:
+        selected = table["engine"]
+    elif task == "map" or other is not None:
+        for gpu in sorted(validated.difference(controls), key=lambda k: (train[k], k)):
+            if profile["required_bytes"][gpu] > profile["hardware"]["free_bytes"]:
+                continue
+            if all(data[gpu] < data[k] for data in (train, test) for k in alternatives):
+                selected = gpu
+                break
+    needed = profile["required_bytes"].get(selected, 0)
+    decision = dict(engine=selected, required_bytes=needed)
+    if selected and selected.startswith("gp"):
+        decision["fallback_engine"] = other
+        if other is not None:
+            decision["advantage_ms"] = min(data[k] - data[selected]
+                                           for data in (train, test) for k in alternatives)
+    entry.update(selected=selected, fastest_external=other)
+    return decision
+
+
 def calibrate(logs, bundle, task):
     engines = {"map": TOOLS, "blastn": ("blastn", "gp11"), "megablast": ("megablast", "gp28")}[task]
     controls = engines[:4] if task == "map" else engines[:1]
@@ -251,36 +283,16 @@ def calibrate(logs, bundle, task):
 
         table = choice(train.get)
         lasso = choice(lambda k: predictions[k][length, count])
-        validated = training & held_out
-        alternatives = sorted(validated.intersection(controls))
-        other = min(alternatives, key=test.get, default=None)
-        # Try every GPU in training order. A validation failure rules out
-        # only that engine. Ties with any validated external favor the latter.
-        selected = other if task == "map" else task
-        if table and table["passed"] and table["engine"] in controls:
-            selected = table["engine"]
-        elif task == "map" or other is not None:
-            for gpu in sorted(validated.difference(controls), key=lambda k: (train[k], k)):
-                if profile["required_bytes"][gpu] > profile["hardware"]["free_bytes"]:
-                    continue
-                if all(data[gpu] < data[k] for data in (train, test) for k in alternatives):
-                    selected = gpu
-                    break
-        needed = profile["required_bytes"].get(selected, 0)
-        decision = dict(length=length, count=count, engine=selected, required_bytes=needed)
+        entry = dict(length=length, count=count, table=table, lasso=lasso,
+                     train_eligible=sorted(training), test_eligible=sorted(held_out),
+                     train_ms=train, test_ms=test)
+        decision = dict(length=length, count=count, **measured_choice(profile, controls, entry))
         if profile["exact_only"]:
             sizes = [len(line) for split in ("train", "test")
                      for line in (bundle / f"{split}-{length}-{count}.fa").read_bytes().splitlines()[1::2]]
             decision.update(min_length=min(sizes), max_length=max(sizes))
-        if selected and selected.startswith("gp"):
-            decision["fallback_engine"] = other
-            if other is not None:
-                decision["advantage_ms"] = min(data[k] - data[selected]
-                                               for data in (train, test) for k in alternatives)
         profile["decisions"].append(decision)
-        results.append(dict(length=length, count=count, table=table, lasso=lasso,
-                            train_eligible=sorted(training), test_eligible=sorted(held_out),
-                            selected=selected, fastest_external=other, train_ms=train, test_ms=test))
+        results.append(entry)
     return profile, dict(comparison=results, quality={f"{s}-{l}": v for (s, l), v in quality.items()})
 
 

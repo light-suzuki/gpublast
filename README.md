@@ -1,6 +1,6 @@
 # GPUBLAST
 
-**0.9.0-alpha.1** · [Downloads](https://github.com/light-suzuki/gpublast/releases) · [日本語の使い方](docs/QUICKSTART.ja.md) · [One-shot measurements](docs/PERFORMANCE_0_9.md)
+**0.9.0-alpha.2** · [Downloads](https://github.com/light-suzuki/gpublast/releases) · [日本語の使い方](docs/QUICKSTART.ja.md) · [One-shot measurements](docs/PERFORMANCE_0_9.md)
 
 Search DNA and proteins on an NVIDIA GPU, map independent reads, or
 let `route` choose between CUDA, BLAST+ and minimap2 using measurements on
@@ -55,9 +55,10 @@ here. A matching column layout does not imply identical hits.
 
 ## Let the computer choose
 
-The optional benchmark needs Python 3.10+, CUDA, BLAST+ and, for genome
-calibration, minimap2. Scripts are embedded. Put external programs on
-PATH and keep the same `BLAST_USAGE_REPORT` setting after calibration.
+The optional benchmark needs Python 3.10+, CUDA and BLAST+. Genome
+calibration also requires 64-bit Python and minimap2. The scripts are
+embedded. Keep the external programs on PATH and use the same
+`BLAST_USAGE_REPORT` setting for calibration and subsequent searches.
 
 ```sh
 gpublast bench -r genome.fa -o measured
@@ -74,8 +75,11 @@ default quick genome benchmark measures two batch sizes. Use `--full` or
 `--extended` for a wider range. Each timed search starts a fresh process
 and includes reading the prepared reference, transfers and output.
 The operating system may cache files. Mapping tests CUDA word sizes
-11, 15 and 28. Local searches check hit overlap with the named BLAST+
-task on up to five additional panels before enabling CUDA.
+11, 15 and 28. For short reads, the benchmark also checks candidate
+placements on a separate batch with a 10% substitution rate and three
+indels per positive read. Local searches check hit overlap with the named
+BLAST+ task on up to five additional panels before enabling CUDA.
+After upgrading, run `bench` in a fresh directory to measure this version.
 
 For proteins, calibrate with representative queries against the actual
 target. `--best-hit` reports one subject per query with a hit. A CUDA

@@ -1,6 +1,6 @@
 //! Explicit top-subject selection for measured protein and translation panels.
 #[cfg(feature = "cuda")]
-use super::device_fallback;
+use super::{cuda_driver_fallback, device_fallback};
 use super::{reporting_matches, Args, Index, Task};
 use crate::protein;
 use anyhow::{bail, ensure, Context, Result};
@@ -374,17 +374,18 @@ fn cuda(
     ) {
         Ok(()) => Ok(None),
         Err(e) if e.downcast_ref::<protein::PairLimit>().is_some() => Ok(Some("pair_limit")),
-        Err(e)
-            if e.downcast_ref::<cudarc::driver::result::DriverError>()
-                .is_some_and(|err| {
-                    err.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY
-                })
-                || e.to_string().starts_with("CUDA batch needs ")
-                || e.to_string().starts_with("protein inputs need ") =>
-        {
-            Ok(Some("insufficient_vram"))
+        Err(e) => {
+            if let Some(reason) = cuda_driver_fallback(&e) {
+                return Ok(Some(reason));
+            }
+            let message = e.to_string();
+            if message.starts_with("CUDA batch needs ")
+                || message.starts_with("protein inputs need ")
+            {
+                return Ok(Some("insufficient_vram"));
+            }
+            Err(e)
         }
-        Err(e) => Err(e),
     }
 }
 

@@ -529,6 +529,27 @@ fn device_fallback(plan: &Value, name: &str, free: u64, total: u64) -> Option<&'
 }
 
 #[cfg(feature = "cuda")]
+fn cuda_driver_fallback(error: &anyhow::Error) -> Option<&'static str> {
+    use cudarc::driver::{result::DriverError, sys::CUresult::*};
+    // A working context does not guarantee the driver can load our PTX.
+    // Invalid kernels and execution failures must still reach the caller.
+    match error.downcast_ref::<DriverError>()?.0 {
+        CUDA_ERROR_OUT_OF_MEMORY => Some("insufficient_vram"),
+        CUDA_ERROR_NO_BINARY_FOR_GPU
+        | CUDA_ERROR_UNSUPPORTED_PTX_VERSION
+        | CUDA_ERROR_JIT_COMPILER_NOT_FOUND
+        | CUDA_ERROR_JIT_COMPILATION_DISABLED
+        | CUDA_ERROR_STUB_LIBRARY
+        | CUDA_ERROR_NO_DEVICE
+        | CUDA_ERROR_DEVICE_UNAVAILABLE
+        | CUDA_ERROR_SYSTEM_NOT_READY
+        | CUDA_ERROR_SYSTEM_DRIVER_MISMATCH
+        | CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE => Some("cuda_unavailable"),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "cuda")]
 fn try_cuda(
     a: &Args,
     root: &Path,
@@ -578,15 +599,11 @@ fn try_cuda(
             if e.is::<gpublast::seed::SeedLimit>() {
                 return Ok(Some("seed_limit"));
             }
-            let oom = e
-                .downcast_ref::<cudarc::driver::result::DriverError>()
-                .is_some_and(|err| {
-                    err.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY
-                });
-            if oom
-                || e.to_string()
-                    .starts_with("estimated CUDA allocation requires ")
-            {
+            if let Some(reason) = cuda_driver_fallback(&e) {
+                return Ok(Some(reason));
+            }
+            let message = e.to_string();
+            if message.starts_with("estimated CUDA allocation requires ") {
                 return Ok(Some("insufficient_vram"));
             }
             return Err(e);
@@ -1159,6 +1176,48 @@ mod tests {
             device_fallback(&plan, "other", 1000, 1024),
             Some("gpu_changed")
         );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn routed_cuda_recognizes_driver_and_jit_incompatibilities() {
+        use cudarc::driver::{result::DriverError, sys::CUresult::*};
+        for code in [
+            CUDA_ERROR_NO_BINARY_FOR_GPU,
+            CUDA_ERROR_UNSUPPORTED_PTX_VERSION,
+            CUDA_ERROR_JIT_COMPILER_NOT_FOUND,
+            CUDA_ERROR_JIT_COMPILATION_DISABLED,
+            CUDA_ERROR_STUB_LIBRARY,
+            CUDA_ERROR_NO_DEVICE,
+            CUDA_ERROR_DEVICE_UNAVAILABLE,
+            CUDA_ERROR_SYSTEM_NOT_READY,
+            CUDA_ERROR_SYSTEM_DRIVER_MISMATCH,
+            CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE,
+        ] {
+            let error = anyhow::Error::new(DriverError(code)).context("load module");
+            assert_eq!(cuda_driver_fallback(&error), Some("cuda_unavailable"));
+        }
+        let oom = anyhow::Error::new(DriverError(CUDA_ERROR_OUT_OF_MEMORY));
+        assert_eq!(cuda_driver_fallback(&oom), Some("insufficient_vram"));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn routed_cuda_propagates_bad_kernels_and_execution_errors() {
+        use cudarc::driver::{result::DriverError, sys::CUresult::*};
+        for code in [
+            CUDA_ERROR_INVALID_PTX,
+            CUDA_ERROR_INVALID_IMAGE,
+            CUDA_ERROR_INVALID_VALUE,
+            CUDA_ERROR_ILLEGAL_ADDRESS,
+            CUDA_ERROR_LAUNCH_FAILED,
+            CUDA_ERROR_UNKNOWN,
+        ] {
+            let error = anyhow::Error::new(DriverError(code));
+            assert_eq!(cuda_driver_fallback(&error), None);
+        }
+        let message = anyhow::anyhow!("CUDA_ERROR_UNSUPPORTED_PTX_VERSION");
+        assert_eq!(cuda_driver_fallback(&message), None);
     }
 
     #[test]
