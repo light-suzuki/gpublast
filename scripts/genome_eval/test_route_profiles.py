@@ -18,6 +18,8 @@ GP_HEADER = (
     "sstart\tsend\tstrand\tscore\tqcov\tcigar\n"
 )
 MEMORY = dict(database_bytes=50, scratch_bytes=10, query_bytes=8, traceback_bytes=32)
+SEED_LIMIT = (b"Error: seed limit (200000000) exceeded; no complete result is available. "
+              b"Increase --max-seeds or word size\n")
 
 
 class Profiles(unittest.TestCase):
@@ -207,6 +209,36 @@ class Profiles(unittest.TestCase):
         self.assertEqual(self.profile["decisions"][0]["advantage_ms"], 3)
         self.misses.add(("train", "gp28"))
         self.assertEqual(self.pick("map"), "sr")
+
+    def test_only_a_full_panel_limit_disqualifies_other_counts(self):
+        self.pick("map")
+        log = self.root / "runs.jsonl"
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        for split in ("train", "test"):
+            stem = self.root / f"{split}-150-2"
+            query, truth = stem.with_suffix(".fa"), stem.with_suffix(".truth.tsv")
+            query.write_bytes((self.root / f"{split}-150-3.fa").read_bytes().split(b">negative")[0])
+            truth.write_bytes(self.truth.read_bytes().split(b"negative")[0])
+            for row in rows.copy():
+                if row["split"] == split and row["panel"]:
+                    argv = [arg.replace(f"{split}-150-3.fa", query.name) for arg in row["argv"]]
+                    stats = dict(row["stats"], query_count=2) if row["stats"] else {}
+                    rows.append(dict(row, count=2, panel=False, argv=argv, stats=stats,
+                                     metrics=dict(row["metrics"], negative=0),
+                                     query_sha256=digest(query), truth_sha256=digest(truth)))
+        for bad_count, expected in [(2, ["gp28", "gp11"]), (3, ["gp28", "gp28"])]:
+            (self.root / f"train-150-{bad_count}-gp11.rejected.tsv").write_bytes(b"")
+            with log.open("w") as out:
+                for row in rows:
+                    if (row["split"], row["engine"], row["count"]) == ("train", "gp11", bad_count):
+                        if row["run"]:
+                            continue
+                        row = dict(row, capacity_limit="seed_limit", diagnostic=SEED_LIMIT.decode().strip(),
+                                   sha256=digest(self.root / f"train-150-{bad_count}-gp11.rejected.tsv"),
+                                   metrics=None, settings={}, stats={})
+                    print(json.dumps(row), file=out)
+            profile, _ = calibrate([log], self.root, "map")
+            self.assertEqual([d["engine"] for d in profile["decisions"]], expected)
 
     def test_map_keeps_model_predictions_separate_from_validated_choice(self):
         self.misses.add(("test", "gp11"))

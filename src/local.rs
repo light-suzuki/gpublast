@@ -9,6 +9,7 @@ use std::{
 };
 
 #[derive(clap::Args, Debug)]
+#[group(id = "SearchIo")]
 pub(crate) struct Args {
     /// Query FASTA, optionally gzip compressed.
     #[arg(short, long, value_name = "FASTA")]

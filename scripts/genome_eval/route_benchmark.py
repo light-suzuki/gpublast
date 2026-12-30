@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -18,6 +19,48 @@ EXTENDED_LENGTHS = {**LENGTHS, 10000: 8}
 QUICK_LENGTHS = {150: 59, 1000: 12}
 TASKS = ["blastn", "megablast", "sr", "map-ont", "gp11", "gp15", "gp28"]
 LOCAL_TASKS = ("blastn", "megablast", "gp11", "gp28")
+HIT_LIMIT = 1_000_000
+
+
+def search_timeout(fmt):
+    # A single BLAST+ search of a large reference can take more than ten minutes.
+    return 7200 if fmt == "blast" else 600
+
+
+def capacity_reason(message):
+    """Only diagnostics emitted before any search output may retire a candidate."""
+    if not isinstance(message, str):
+        return None
+    if message == ("Error: seed limit (200000000) exceeded; no complete result is available. "
+                   "Increase --max-seeds or word size"):
+        return "seed_limit"
+    match = re.fullmatch(
+        r"Error: query [1-9][0-9]* needs ([0-9]+) seeds on one strand \([0-9]+ bytes of seed records\); "
+        r"--seed-batch is 67108864\. Increase --seed-batch only if memory permits or split the input; "
+        r"no partial output", message)
+    if match and int(match[1]) > 67_108_864:
+        return "seed_batch"
+    match = re.fullmatch(
+        r"Error: estimated CUDA allocation requires ([0-9]+) bytes, only ([0-9]+) bytes free; "
+        r"use a smaller scan tile or CPU", message)
+    if match and int(match[1]) > int(match[2]):
+        return "insufficient_vram"
+    return None
+
+
+def run_search(cmd, fmt, output):
+    try:
+        result = subprocess.run(cmd, stdout=output, stderr=subprocess.PIPE, check=True,
+                                timeout=search_timeout(fmt))
+    except subprocess.CalledProcessError as exc:
+        if fmt != "gp" or exc.returncode != 1 or not exc.stderr:
+            raise
+        reason = capacity_reason(exc.stderr.decode("ascii", "replace").strip())
+        output.flush()
+        if reason is None or os.fstat(output.fileno()).st_size:
+            raise
+        return exc.stderr, reason
+    return result.stderr, None
 
 
 def batch_sizes(length, extended=False, quick=False):
@@ -58,17 +101,28 @@ def cuda_report(stderr, engine, version):
     return stats, settings
 
 
-def cuda_budget(stats, count, threads, rows):
-    if stats.get("truncated") is not False or stats.get("truncated_queries", []) != []:
+def cuda_budget(stats, count, threads, rows, *, truncated=False):
+    total = rows
+    if truncated:
+        total = stats.get("total_hits")
+        dropped = stats.get("truncated_queries")
+        if (stats.get("truncated") is not True or rows != HIT_LIMIT or type(total) is not int
+                or total <= rows or not isinstance(dropped, list) or not dropped
+                or any(not isinstance(d, dict) or type(d.get("query_number")) is not int
+                       or not 1 <= d["query_number"] <= count or type(d.get("dropped_by_global_cap")) is not int
+                       or d["dropped_by_global_cap"] <= 0 for d in dropped)
+                or sum(d["dropped_by_global_cap"] for d in dropped) != total - rows):
+            raise ValueError("inconsistent GPUBLAST hit limit")
+    elif stats.get("truncated") is not False or stats.get("truncated_queries", []) != []:
         raise ValueError("missing or truncated GPUBLAST results")
     if stats.get("dp_cpu_fallback") != 0 or stats.get("auto") is not None:
         raise ValueError("expected CUDA search without CPU DP fallback")
-    expected = dict(query_count=count, threads=threads, total_hits=rows, emitted_hits=rows,
+    expected = dict(query_count=count, threads=threads, total_hits=total, emitted_hits=rows,
                     dp_cpu_fallback=0)
     if any(type(stats.get(k)) is not int or stats[k] != v for k, v in expected.items()):
         raise ValueError("inconsistent GPUBLAST query, thread or hit count")
     if (type(stats.get("seed_count")) is not int or not 0 <= stats["seed_count"] <= 200_000_000
-            or not 0 <= rows <= 1_000_000 or type(stats.get("gapped_flank")) is not int
+            or not 0 <= rows <= HIT_LIMIT or type(stats.get("gapped_flank")) is not int
             or stats["gapped_flank"] < 1):
         raise ValueError("invalid GPUBLAST seed count, hit count or gapped flank")
     memory = stats.get("memory", {})
@@ -202,7 +256,7 @@ def arguments(a, engine, query):
     return "gp", [a.binary, "search", "--db", root / "gp", "--query", query,
                   "--backend", "cuda", "--threads", t, "--mode", "gapped",
                   "--word-size", engine[2:], *(["--min-coverage", "80"] if mapping else []),
-                  "--max-seeds", "200000000", "--max-hits", "1000000"]
+                  "--max-seeds", "200000000", "--max-hits", str(HIT_LIMIT)]
 
 
 def run(a):
@@ -224,7 +278,7 @@ def run(a):
         if digest(root / path) != meta["sha256"]:
             raise RuntimeError("index mismatch: " + path)
     a.out.mkdir(parents=True)
-    with (a.out / "runs.jsonl").open("x") as log:
+    with (a.out / "runs.jsonl").open("x") as log, tempfile.TemporaryDirectory(dir=a.out) as scratch:
         for split in a.splits:
             for length in a.lengths:
                 sizes = batch_sizes(length, a.extended, a.quick)
@@ -235,42 +289,56 @@ def run(a):
                     truth = root / (stem + ".truth.tsv")
                     query_id, truth_id = digest(query), digest(truth)
                     timers = {k: [] for k in tools}
-                    hashes, metrics = {}, {}
+                    hashes, metrics, rejected = {}, {}, {}
                     for rep in range(a.repeat):
                         offset = rep % len(tools)
                         for engine in tools[offset:] + tools[:offset]:
+                            if engine in rejected:
+                                continue
                             fmt, cmd = arguments(a, engine, query)
-                            path = a.out / f"{stem}-{engine}.tsv"
+                            # Preserve run 0 for later verification even if a repeat hits a limit.
+                            path = a.out / f"{stem}-{engine}.tsv" if rep == 0 else Path(scratch) / "repeat.tsv"
                             with path.open("wb") as handle:
                                 start = time.perf_counter()
-                                p = subprocess.run(cmd, stdout=handle, stderr=subprocess.PIPE,
-                                                   check=False, timeout=600)
+                                stderr, limit = run_search(cmd, fmt, handle)
                                 ms = round((time.perf_counter() - start) * 1000, 3)
-                            if p.returncode != 0:
-                                raise RuntimeError((cmd, p.stderr[-1500:]))
                             stats, settings = {}, {}
-                            if fmt == "gp":
-                                stats, settings = cuda_report(p.stderr, engine, versions[0])
+                            if fmt == "gp" and not limit:
+                                stats, settings = cuda_report(stderr, engine, versions[0])
+                                if stats.get("truncated") is True:
+                                    limit = "truncated"
                             sha = digest(path)
-                            if hashes.setdefault(engine, sha) != sha:
-                                raise RuntimeError("unstable output: " + engine)
-                            if rep == 0:
-                                metrics[engine] = score(path, fmt, truth)
-                            if fmt == "gp":
-                                cuda_budget(stats, n, a.threads, metrics[engine]["rows"])
-                            timers[engine].append(ms)
+                            if limit:
+                                rejected[engine] = limit
+                                path = path.rename(a.out / f"{stem}-{engine}.rejected.tsv")
+                                measured = score(path, fmt, truth) if stats else None
+                                print(f"{stem} {engine} rejected: {limit}", file=sys.stderr, flush=True)
+                            else:
+                                if hashes.setdefault(engine, sha) != sha:
+                                    raise RuntimeError("unstable output: " + engine)
+                                if rep == 0:
+                                    metrics[engine] = score(path, fmt, truth)
+                                measured = metrics[engine]
+                                timers[engine].append(ms)
+                            if stats:
+                                cuda_budget(stats, n, a.threads, measured["rows"], truncated=limit == "truncated")
                             row = dict(grid=a.grid, split=split, length=length, count=n, panel=n == panel,
                                        engine=engine, backend="cuda" if fmt == "gp" else None,
                                        versions=versions, bundle_sha256=index_id, purpose=a.purpose,
                                        hardware_sha256=hardware_id,
-                                       threads=a.threads, run=rep, ms=ms, metrics=metrics[engine],
+                                       threads=a.threads, run=rep, ms=ms, metrics=measured,
                                        sha256=sha, query_sha256=query_id, truth_sha256=truth_id,
                                        stats=stats, settings=settings, blast_usage_report=reporting,
                                        argv=list(map(str, cmd)), reference=info["reference_sha256"])
+                            if limit:
+                                row["capacity_limit"] = limit
+                                if not stats:
+                                    row["diagnostic"] = stderr.decode("ascii").strip()
                             print(json.dumps(row), file=log, flush=True)
                     if (digest(query), digest(truth)) != (query_id, truth_id):
                         raise ValueError("query or truth panel changed during timing")
-                    print(stem, {k: round(statistics.median(v), 2) for k,v in timers.items()}, flush=True)
+                    print(stem, {k: round(statistics.median(v), 2) for k,v in timers.items()
+                                 if k not in rejected}, flush=True)
 
 
 if __name__ == "__main__":
@@ -310,6 +378,11 @@ if __name__ == "__main__":
     elif args.out:
         if args.purpose == "local" and not set(LOCAL_TASKS).intersection(args.tools):
             ap.error("local search requires blastn, megablast, gp11 or gp28")
-        run(args)
+        try:
+            run(args)
+        except subprocess.CalledProcessError as exc:
+            if exc.stderr:
+                print(exc.stderr[-1500:].decode("utf-8", "replace"), file=sys.stderr)
+            raise
     else:
         ap.error("provide --reference to prepare, or --out to measure")

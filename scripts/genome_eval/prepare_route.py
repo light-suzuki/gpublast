@@ -15,7 +15,7 @@ if sys.version_info < (3, 10):
 
 from calibrate_route import calibrate
 from local_validation import verify_local, verify_short_map
-from route_benchmark import HERE, arguments, batch_sizes, blast_usage_report
+from route_benchmark import HERE, arguments, batch_sizes, blast_usage_report, search_timeout
 
 
 REPEATS = 3
@@ -80,10 +80,10 @@ def choose_threads(a, tools):
         for n in candidates[offset:] + candidates[:offset]:
             probe.threads = n
             for engine in times[n]:
-                _, cmd = arguments(probe, engine, query)
+                fmt, cmd = arguments(probe, engine, query)
                 with tempfile.TemporaryFile(dir=a.bundle) as output:
                     start = time.perf_counter_ns()
-                    subprocess.run(cmd, stdout=output, stderr=subprocess.PIPE, check=True, timeout=600)
+                    subprocess.run(cmd, stdout=output, stderr=subprocess.PIPE, check=True, timeout=search_timeout(fmt))
                     elapsed = (time.perf_counter_ns() - start) / 1e6
                 times[n][engine].append(elapsed)
     totals = {n: sum(statistics.median(v) for v in tools_ms.values())

@@ -3,6 +3,7 @@ mod doctor;
 mod local;
 mod mapping;
 mod nucleotide;
+mod placements;
 mod primer_fit;
 mod protein;
 mod route;
@@ -378,7 +379,16 @@ fn parse_x_drop(value: &str) -> Result<XDrop, String> {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let seqroute = env!("CARGO_BIN_NAME") == "seqroute";
+    if seqroute && std::env::var_os("_SEQROUTE_BENCH_WORKER").is_none() {
+        return route::frontend::run();
+    }
+    // The embedded benchmark calls this same executable for engine timings.
+    // Keep the engine version in the calibration independent of the filename.
+    let cli = Cli::parse_from(
+        std::iter::once(std::ffi::OsString::from("gpublast")).chain(std::env::args_os().skip(1)),
+    );
+    match cli.command {
         Command::Db(args) => run_db(args.command),
         Command::Bench(args) => bench::run(args),
         Command::Blastn(args) => nucleotide::run(*args, Preset::Blastn),

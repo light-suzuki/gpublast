@@ -4,6 +4,8 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[path = "frontend.rs"]
+pub(crate) mod frontend;
 #[path = "protein_route.rs"]
 mod protein_route;
 use std::{
@@ -41,12 +43,17 @@ pub(super) struct Args {
     /// Bypass classification and use the named BLAST+ task directly.
     #[arg(long)]
     native: bool,
+    /// Write DNA hits with the same coordinates and columns across engines.
+    #[arg(long, conflicts_with_all = ["native", "best_hit", "blast_db"])]
+    unified: bool,
     /// Run minimap2 directly on independent reads with this bundle's index.
     #[arg(short='x', long, value_enum, requires="bundle", conflicts_with_all=["profile","best_hit","native","blast_db"])]
     preset: Option<Preset>,
     /// Use a protein calibration bundle to report one best subject per query.
     #[arg(long, requires="bundle", conflicts_with_all = ["native","profile","blast_db"])]
     best_hit: bool,
+    #[arg(skip)]
+    protein_profile: Option<Vec<u8>>,
     /// Query FASTA. Placement also accepts single-read FASTQ. Gzip is detected by content.
     #[arg(long, short)]
     query: PathBuf,
@@ -615,7 +622,17 @@ fn try_cuda(
     if result.stats.dp_cpu_fallback != Some(0) {
         return Ok(Some("cpu_dp_fallback"));
     }
-    crate::write_new(out, |dest| search::write_tsv(dest, &result))?;
+    if a.unified {
+        let engine = plan["engine"].as_str().context("missing CUDA engine")?;
+        let mut count = 0;
+        crate::write_new(out, |dest| {
+            count = crate::placements::write_gpu(dest, &result, engine)?;
+            Ok(())
+        })?;
+        plan["hits"] = count.into();
+    } else {
+        crate::write_new(out, |dest| search::write_tsv(dest, &result))?;
+    }
     plan["backend"] = "cuda".into();
     plan["executed"] = true.into();
     Ok(None)
@@ -658,10 +675,21 @@ fn uncompressed_query(path: &Path) -> Result<Option<tempfile::NamedTempFile>> {
 }
 
 pub(super) fn run(a: Args) -> Result<()> {
-    let start = Instant::now();
+    run_from(a, Instant::now())
+}
+
+fn run_from(a: Args, start: Instant) -> Result<()> {
     ensure!(a.query.is_file(), "missing query file");
     validate_outputs([&a.out])?;
     let root = a.bundle.as_deref().unwrap_or(Path::new("."));
+    ensure!(
+        !a.unified
+            || matches!(
+                a.task,
+                Task::Map | Task::Blastn | Task::BlastnShort | Task::Megablast
+            ),
+        "unified coordinates require a DNA search"
+    );
     if a.best_hit {
         return protein_route::run(&a, root, start);
     }
@@ -703,13 +731,25 @@ pub(super) fn run(a: Args) -> Result<()> {
     } else {
         Route::External(None)
     };
+    plan["task"] = (if a.task == Task::Map {
+        "map"
+    } else {
+        program(a.task)
+    })
+    .into();
     plan["threads"] = workers.into();
     plan["executed"] = false.into();
     plan["planning_us"] = json!(start.elapsed().as_micros());
     let selected = match route {
         Route::External(engine) => engine,
         Route::Cuda { engine, fallback } => {
-            plan["format"] = "gpublast-tsv".into();
+            plan["format"] = (if a.unified {
+                "hits-tsv"
+            } else {
+                "gpublast-tsv"
+            })
+            .into();
+            plan["provider"] = "GPUBLAST".into();
             plan["engine"] = serde_json::to_value(engine)?;
             if a.out.is_none() {
                 println!("{plan}");
@@ -795,7 +835,13 @@ pub(super) fn run(a: Args) -> Result<()> {
         }
     };
     plan["engine"] = name.clone();
-    plan["format"] = format.into();
+    plan["format"] = (if a.unified { "hits-tsv" } else { format }).into();
+    plan["provider"] = (if format == "paf" {
+        "minimap2"
+    } else {
+        "BLAST+"
+    })
+    .into();
     if let Some(out) = &a.out {
         let tmp = tempfile::NamedTempFile::new_in(output_parent(out))?;
         cmd.stdout(tmp.as_file().try_clone()?);
@@ -836,7 +882,16 @@ pub(super) fn run(a: Args) -> Result<()> {
             );
         }
         eprint!("{log}");
-        tmp.persist_noclobber(out).map_err(|e| e.error)?;
+        if a.unified {
+            let mut count = 0;
+            crate::write_new(out, |dest| {
+                count = crate::placements::write_external(dest, tmp.path(), preset)?;
+                Ok(())
+            })?;
+            plan["hits"] = count.into();
+        } else {
+            tmp.persist_noclobber(out).map_err(|e| e.error)?;
+        }
         plan["executed"] = true.into();
         plan["total_ms"] = (start.elapsed().as_secs_f64() * 1000.0).into();
     }
@@ -877,8 +932,10 @@ mod tests {
             bundle: Some(root.to_owned()),
             blast_db: None,
             native: false,
+            unified: false,
             preset: None,
             best_hit: false,
+            protein_profile: None,
             query,
             profile: Some(root.join("fixture.json")),
             threads: None,

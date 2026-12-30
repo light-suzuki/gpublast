@@ -1,32 +1,91 @@
-# GPUBLAST
+# SeqRoute
 
-**0.9.0-alpha.3** · [Downloads](https://github.com/light-suzuki/gpublast/releases) · [日本語の使い方](docs/QUICKSTART.ja.md) · [One-shot measurements](docs/PERFORMANCE_0_9.md)
+**0.10.0-alpha.1** · [Downloads](https://github.com/light-suzuki/seqroute/releases) · [日本語の使い方](docs/QUICKSTART.ja.md) · [CUDA-only project](https://github.com/light-suzuki/gpublast-cuda)
 
-Search DNA and proteins on an NVIDIA GPU, map independent reads, or
-let `route` choose between CUDA, BLAST+ and minimap2 using measurements on
-your own computer. Use native BLAST+ when downstream analysis depends
-on its exact HSP or statistical output.
+SeqRoute measures CUDA GPUBLAST, BLAST+ and minimap2 on your machine.
+Give it a reference directory and a query file. It chooses an engine for
+the whole file, runs the search and reports which engine ran.
 
 ## First search
 
-Extract the Windows x86-64 ZIP or Linux x86-64 tarball. Replace `gpublast`
-with `.\gpublast.exe` in PowerShell or `./gpublast` on Linux if the program
-is outside PATH. The binaries contain PTX and need a compatible NVIDIA
-driver for CUDA search. The archives were tested on Windows and WSL2
-Ubuntu 24.04 without NVRTC on the library path. The Linux binary links
-against glibc. For other Linux environments see the source build below.
+Use `.\seqroute.exe` in PowerShell or `./seqroute` in Linux and WSL2
+if the program is outside PATH. The downloadable builds include PTX.
+Genome setup needs a compatible NVIDIA driver, 64-bit Python 3.10+,
+`blastn`, `makeblastdb` and `minimap2` on PATH. Start with an uncompressed
+genome FASTA containing a contig longer than 100 kb. Use a fresh output
+directory on the drive where you plan to search.
 
 ```sh
-gpublast doctor --bench
-gpublast db build -i genome.fa.gz -o genome.db
-gpublast blastn -q genes.fa -d genome.db -e 1e-5 -N 10 -o hits.tsv --stats run.json
+seqroute bench -r genome.fa -o ref
+seqroute -d ref -q reads.fq.gz -o positions.tsv
 ```
 
-Direct searches run offline without calibration or external aligners.
-Create the parent directory first and give each output a new path.
-Use `--help` after a command to see its options.
+Omit `-o` to see the plan without searching. After a search, the JSON
+summary gives `provider`, `engine`, `reason`, `format`, `planning_us` and
+`total_ms`. A plan can change at runtime, for example if GPU memory is
+busy. Files are never overwritten. Use `seqroute search --help` for options.
 
-## Choose a command
+| Goal | Command |
+| --- | --- |
+| Place independent reads on the reference | `seqroute -d ref -q reads.fa -o positions.tsv` |
+| Find local matches | `seqroute blastn -d ref -q genes.fa -o hits.tsv` |
+| Find matches between closely related DNA sequences | `seqroute megablast -d ref -q genes.fa -o similar.tsv` |
+| Get the original BLAST+ hits and E-values | `seqroute blastn -d ref -q genes.fa --native -o ncbi.tsv` |
+| Keep minimap2 PAF for independent reads | `seqroute map -d ref -q reads.fq.gz -x sr --raw -o reads.paf` |
+| Use a prebuilt BLAST+ database without calibration | `seqroute blastp --blast-db proteins -q peptides.fa -o ncbi-aa.tsv` |
+| Check the GPU, free VRAM and transfer speed | `seqroute doctor --bench` |
+
+The default DNA TSV has a header and ten columns. Query and subject spans
+are one-based, inclusive and ascending. The strand column gives their
+relative orientation. Keep `score_type` and `engine` with each score.
+CUDA raw scores, BLAST+ bit scores and minimap2 alignment scores use
+different scales. `--raw` keeps the selected DNA engine's native format.
+`--native` bypasses the classifier and writes BLAST+ outfmt 6 with the
+E-value in column 11. Use a BLAST task when local alignments matter, since
+placement and local search have different quality criteria.
+
+### Proteins and translated searches
+
+Use a separate directory for each of `blastp`, `blastx`, `tblastn` or
+`tblastx`. Supply at least 16 distinct representative queries for calibration.
+SeqRoute reads the task from the directory. Ordinary searches report
+one best subject per matched query. Use `--native` for all BLAST+ rows.
+
+```sh
+seqroute bench --task blastp -r proteins.fa -q representative.fa -o aa
+seqroute -d aa -q peptides.fa -o best.tsv
+seqroute -d aa -q peptides.fa --native -o all.tsv
+```
+
+A CUDA decision sends missed queries to BLAST+ together. For `tblastx`,
+the recheck includes ties for the leading subject that disagree on strand.
+[Protein search limits](docs/PROTEIN.md) explain what this can miss.
+
+## What the benchmark covers
+
+The quick genome setup tests 64 queries of about 150 bases and 16 of
+about 1,000 bases. It uses BLAST+ outside those measured sizes. Use
+`--full` or `--extended` to cover a wider range. Keep `BLAST_USAGE_REPORT`
+consistent between calibration and search. Calibration files include
+sequence data. Keep them as private as the inputs.
+
+The benchmark times fresh processes, including index loading, GPU transfer
+and output. The OS may cache files. A candidate must pass the relevant
+accuracy checks. Placement compares known locations and strands. Local
+search checks coverage of BLAST+ alignments. If a CUDA candidate exceeds
+a known seed, memory or hit limit, setup records the failure and considers
+the remaining candidates. SeqRoute never selects a CPU version of GPUBLAST.
+Run `bench` in a new directory after an upgrade.
+
+[Routing rules and calibration](docs/ROUTING.md) · [Earlier measurements](docs/PERFORMANCE_0_9.md)
+
+## Existing GPUBLAST commands
+
+The included `gpublast` binary keeps existing scripts and primer workflows
+working. Its `map` and `blastn` commands run the CUDA implementation
+directly. Its `route` command preserves the original engine output.
+For only the seven CUDA search tasks, see
+[gpublast-cuda](https://github.com/light-suzuki/gpublast-cuda).
 
 | Goal | Command | Details |
 | --- | --- | --- |
@@ -53,48 +112,7 @@ E-value. `--outfmt 6` writes twelve columns without a header.
 [Statistical models](docs/EVALUE.md) apply to the alignment scores produced
 here. A matching column layout does not imply identical hits.
 
-## Let the computer choose
-
-The optional benchmark needs Python 3.10+, CUDA and BLAST+. Genome
-calibration also requires 64-bit Python and minimap2. The scripts are
-embedded. Keep the external programs on PATH and use the same
-`BLAST_USAGE_REPORT` setting for calibration and subsequent searches.
-
-```sh
-gpublast bench -r genome.fa -o measured
-gpublast route --bundle measured --task map -q reads.fq.gz
-gpublast route --bundle measured --task map -q reads.fq.gz -o placements.txt
-gpublast route --bundle measured --task blastn -q genes.fa -o local.txt
-gpublast route --bundle measured --task map -x sr -q reads.fq.gz -o short.paf
-gpublast route --task blastp --blast-db ncbi_proteins -q peptides.fa -o native.tsv
-```
-
-Without `-o`, `route` prints a JSON plan. With `-o`, it runs the search
-and prints the actual engine, format and time. Native formats vary. The
-default quick genome benchmark measures two batch sizes. Use `--full` or
-`--extended` for a wider range. Each timed search starts a fresh process
-and includes reading the prepared reference, transfers and output.
-The operating system may cache files. Mapping tests CUDA word sizes
-11, 15 and 28. For short reads, the benchmark also checks candidate
-placements on a separate batch with a 10% substitution rate and three
-indels per positive read. Local searches check hit overlap with the named
-BLAST+ task on up to five additional panels before enabling CUDA.
-After upgrading, run `bench` in a fresh directory to measure this version.
-
-For proteins, calibrate with representative queries against the actual
-target. `--best-hit` reports one subject per query with a hit. A CUDA
-decision sends unmatched queries to BLAST+ in one batch. For `tblastx`,
-that batch includes ties for the top subject with conflicting strand
-directions. The benchmark counts this extra work. [Selection and limits](docs/PROTEIN.md).
-
-```sh
-gpublast bench --task blastp -r proteins.fa -q representative.fa -o measured-aa
-gpublast route --task blastp --best-hit --bundle measured-aa -q peptides.fa -o best.tsv
-```
-
-The router never selects the GPUBLAST CPU backend. The older explicit
-backend choices remain available on `search`, `session` and `primer`.
-See [scope](docs/SCOPE.md) and the [JSON Lines API](docs/SESSIONS.md).
+The [JSON Lines API](docs/SESSIONS.md) remains available to existing clients.
 
 ## Build from source
 
@@ -105,7 +123,7 @@ them ahead of time.
 
 ```sh
 cargo build --locked --release --features cuda
-cargo test --locked --features cuda --bin gpublast -- route:: bench::tests protein::database::tests mapping::input::tests
+cargo test --locked --features cuda --bin seqroute -- route:: placements:: bench::tests protein::database::tests mapping::input::tests
 cargo test --locked --features cuda --test cuda_dp_only -- --ignored
 python3 -B -m unittest discover -s scripts/genome_eval -p 'test_*.py'
 ```

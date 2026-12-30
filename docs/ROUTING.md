@@ -1,4 +1,40 @@
-# Experimental query routing
+# SeqRoute and the calibration directory
+
+Use `seqroute` to choose an engine for a whole file. The examples below
+also show `gpublast route` for existing scripts. Both entry points run
+the same router in process.
+
+```sh
+seqroute bench -r genome.fa -o plants
+seqroute -d plants -q reads.fq.gz -o positions.tsv
+seqroute blastn -d plants -q genes.fa -o local.tsv
+seqroute blastn -d plants --native -q genes.fa -o ncbi.tsv
+```
+
+SeqRoute normally produces ten tab-separated columns for DNA.
+
+| Columns | Meaning |
+| --- | --- |
+| `qseqid`, `sseqid` | Query and reference identifiers |
+| `qstart`, `qend`, `sstart`, `send` | One-based inclusive intervals with low coordinate first |
+| `strand` | Relative strand of the match, `+` or `-` |
+| `score`, `score_type` | GPUBLAST raw score (`raw`), BLAST+ bit score (`bitscore`) or minimap2 alignment score (`AS`) |
+| `engine` | `gp11`, `gp15`, `gp28`, `blastn`, `blastn-short`, `megablast`, `sr` or `map-ont` |
+
+The order and number of rows follow the selected engine. Scores from
+different engines need separate interpretation. `--raw` keeps its original
+format. `--native` selects BLAST+ and writes the original 12 columns,
+including E-values. In a [protein directory](PROTEIN.md), `seqroute -d DIR
+-q FILE -o OUT` selects the benchmarked task and produces the best-subject
+table. Append `--native` to return all BLAST+ rows for that task.
+
+Omit `-o` for the plan. `provider` names the software and `engine` identifies
+the method. `planning_us` includes argument parsing and directory selection
+in SeqRoute. The compatibility CLI starts that timer when it enters the
+router. `total_ms` includes saving the results. Time the process separately
+to include startup and final shutdown.
+
+### Compatibility CLI
 
 `gpublast route` chooses a search engine for a file. The default task is independent read placement. Specify `--task blastn` or `--task megablast` for nucleotide similarity searches. See [protein calibration](PROTEIN.md) for translated queries or targets. CUDA searches run in the router process. The router never selects the GPUBLAST CPU backend.
 
@@ -18,7 +54,9 @@ Use a CUDA build and an uncompressed genomic FASTA with at least one contig long
 
 `bench` checks the tools and reads `doctor --json` before building indexes. It needs a working NVIDIA driver and either embedded PTX or a compatible NVRTC installation. For a source checkout, build with `cargo build --locked --release --features cuda`. Use an unused output directory and allow space for the indexes, sampled queries and search tables. The selected directory should stay on the drive you want to measure.
 
-The default `--quick` run tests two batches on each of two independent panels. The 150-base panel contains 59 known origins and 5 negative controls. The 1,000-base panel contains 12 known origins and 4 negative controls. Every measured search starts a fresh process, performs one search and exits. No database stays resident in a search server. Three repetitions per engine and batch give 132 timed searches (84 for mapping and 48 for local search). The thread comparison and additional accuracy checks are counted separately. An OS file cache can still affect read times.
+The default `--quick` run tests two batches on each of two independent panels. The 150-base panel contains 59 known origins and 5 negative controls. The 1,000-base panel contains 12 known origins and 4 negative controls. Every measured search starts a fresh process, performs one search and exits. No database stays resident in a search server. With all candidates available, three repetitions per engine and batch give 132 timed searches (84 for mapping and 48 for local search). The thread comparison and additional accuracy checks are counted separately. An OS file cache can still affect read times.
+
+A known CUDA capacity failure retires the candidate. The report records `capacity_rejected` with a reason for each affected batch (seed count, seeds on one strand, insufficient VRAM or a truncated output). A failed full accuracy panel rules out that candidate for the entire length. Other valid engines remain eligible. Unrecognized errors, inconsistent data and timeouts stop calibration. The time limit per search in the genome comparison is 7,200 seconds for BLAST+ and 600 seconds for the other tools.
 
 By default, the benchmark also compares one thread, half the logical CPUs available to GPUBLAST (rounded up), and all available logical CPUs. Duplicate counts are removed. Each candidate runs BLAST+ blastn and minimap2 sr three times on the 1 kb training batch. The smallest sum of the two median times wins, with ties going to fewer threads. The selected count applies to all calibration searches and subsequent routed queries. This samples two external engines on one workload. To use a fixed count and skip the comparison, add `-t 8`.
 

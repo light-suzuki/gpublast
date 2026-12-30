@@ -1,15 +1,32 @@
-# GPUBLAST 0.9 の使い方
+# SeqRoute の使い方
 
-[配布ページ](https://github.com/light-suzuki/gpublast/releases)で Windows x86-64 用の ZIP か Linux x86-64 用の tar.gz を選び、展開します。
-以下は Windows の PowerShell で、展開先を開いて実行する例です。
-Linux と WSL2 Ubuntu では先頭の `.\gpublast.exe` を `./gpublast` に置き換えてください。
-Linux 用の実行ファイルは glibc を使います。動作を確認した環境は WSL2 の Ubuntu 24.04 です。
-各コマンドの末尾に `--help` を付けると、使える引数を表示します。
+最初に `bench` で、パソコンと参照配列に合う検索方法を調べます。
+次からは `-d` に測定したフォルダー、`-q` に調べる配列、`-o` に結果の保存先を指定します。
+
+```powershell
+.\seqroute.exe bench -r genome.fa -o measured
+.\seqroute.exe -d measured -q reads.fq.gz -o positions.tsv
+```
+
+[配布ページ](https://github.com/light-suzuki/seqroute/releases)から Windows x86-64 用の ZIP か Linux x86-64 用の tar.gz を選んで展開してください。
+以下は Windows の PowerShell で展開先から実行する例です。Linux と WSL2 Ubuntu では `.\seqroute.exe` を `./seqroute` に置き換えます。
+Linux 版は glibc を使います。検索オプションは `seqroute search --help` で確認できます。
+
+| 調べたいこと | コマンド | 選択の対象 |
+| --- | --- | --- |
+| ゲノム上のどこに由来するか | `seqroute -d measured -q reads.fa -o positions.tsv` | CUDA版GPUBLAST、BLAST+、minimap2 |
+| 部分的に似た区間がどこにあるか | `seqroute blastn -d measured -q genes.fa -o local.tsv` | CUDA版GPUBLAST、BLAST+ |
+| よく似た塩基配列を探す | `seqroute megablast -d measured -q genes.fa -o close.tsv` | CUDA版GPUBLAST、BLAST+ |
+| BLAST+のE値や全ヒットを確認する | `seqroute blastn -d measured --native -q genes.fa -o ncbi.tsv` | BLAST+ |
+| タンパク質や翻訳産物で最上位の配列を探す | `seqroute -d measured-aa -q peptides.fa -o best.tsv` | CUDA版GPUBLAST、BLAST+ |
+
+実行先はファイルごとに決まります。ゲノムのフォルダーでは、タスク名を省くと `map` で位置を探します。
+タンパク質や翻訳検索のフォルダーでは、測定時に指定したタスクを使います。GPUBLASTの検索はCUDAで実行します。
 
 ## まず GPU と転送速度を調べる
 
 ```powershell
-.\gpublast.exe doctor --bench
+.\seqroute.exe doctor --bench
 ```
 
 CUDA 検索には対応する NVIDIA ドライバーが必要です。配布用の実行ファイルには GPU で使う PTX を収録しています。
@@ -23,15 +40,19 @@ CUDA 検索には対応する NVIDIA ドライバーが必要です。配布用�
 参照には、10万塩基を超える配列があり、測定用の領域を十分に切り出せる未圧縮のゲノム FASTA を使います。
 
 ```powershell
-.\gpublast.exe bench -r genome.fa -o measured
-.\gpublast.exe route --bundle measured --task map -q reads.fq.gz
-.\gpublast.exe route --bundle measured --task map -q reads.fq.gz -o placements.txt
-.\gpublast.exe route --bundle measured --task blastn -q genes.fa -o hits.txt
+.\seqroute.exe bench -r genome.fa -o measured
+.\seqroute.exe -d measured -q reads.fq.gz
+.\seqroute.exe -d measured -q reads.fq.gz -o positions.tsv
+.\seqroute.exe blastn -d measured -q genes.fa -o hits.tsv
 ```
 
 1. `bench` が参照用の索引を作り、CPU のスレッド数を変えて処理時間を測ります。最初は 150 塩基を64本、1,000塩基を16本の2条件で測ります。`--full` は12条件、`--extended` は23条件です。
-2. `route` は `-o` を省くと実行計画だけを表示します。`-o` を付けると検索し、実際に使用したエンジン、出力形式、時間を JSON で知らせます。出力先には新しい名前を指定してください。
+2. `-o` を省くと実行計画だけを表示します。指定すると検索を実行し、実際に使ったソフト名を `provider`、設定を `engine`、選択理由を `reason`、出力形式を `format` に記録します。保存先には新しい名前を指定してください。
 3. `map` はリードの由来位置を調べます。`blastn` と `megablast` は副次的な局所一致も評価して選びます。クエリの長さや本数が測定範囲を外れると、通常は BLAST+ に戻ります。`blastn-short` の自動経路は BLAST+ です。
+
+最初の2条件では、測った本数と各条件で観測した長さの範囲に限って自動選択します。
+検索中にGPUの空きメモリが不足した場合などは、結果を保存する前に別の検索先に切り替えます。
+測定中にGPUの候補数やメモリ、ヒット数が上限に達した場合は、対象の方法を候補から外します。理由は検証記録の `capacity_rejected` で確認できます。
 
 マッピングでは、11、15、28 塩基の一致を起点にする3通りの CUDA 検索を比べます。
 150塩基の試験で blastn 以外の方法が候補に残ると、別の位置から切り出した配列で再確認します。
@@ -52,23 +73,34 @@ OS のファイルキャッシュは消しません。参照配列、実行環�
 GPUの接続を変えた場合、次のように転送速度だけを測り直すこともできます。保存先は使用する測定ディレクトリです。
 
 ```powershell
-.\gpublast.exe doctor --bench --json > measured/current-hardware.json
+.\seqroute.exe doctor --bench --json > measured/current-hardware.json
 ```
 
 このファイルがあると、参照配列の転送に余計にかかる時間を計算し、実測した短縮時間を使い切る場合は検証済みの外部ツールを選びます。ファイルが空のときや読み取れないときも外部ツールに戻り、理由を `hardware_probe_failed` と表示します。タンパク質検索でも同じ方法を使えます。検索のたびに転送速度を測ることはありません。
 
-### 出力形式を固定する場合
+### 出力の列とE値
 
-自動選択では出力の列がエンジンにより変わります。BLAST+ の12列が必要な場合は、次の例のように BLAST+ のタスク名と `--native` を指定します。`--task map` と `--native` は併用できません。
-minimap2 の PAF を使う場合は `-x sr` または `-x map-ont` を指定します。
-ここでのリードは1本ずつ扱います。ペアエンドやスプライスを考慮する場合は、必要な設定で minimap2 本体を使ってください。
+塩基配列の検索結果は、どのソフトで検索しても同じ10列のTSVで保存します。
+`qseqid` と `sseqid` は配列名、`qstart`、`qend`、`sstart`、`send` はそれぞれの区間です。
+位置は1から数え、両端を含めて左から小さい順に書きます。`strand` は両配列の相対的な向きです。
+`score` の単位は `score_type`、実行した方法は `engine` に残ります。
+CUDAの素点、BLAST+のビットスコア、minimap2のアラインメントスコアは尺度が異なります。
+
+**E値やBLAST+が報告するヒットをすべて必要とする場合は、`--native` を付けます。**
+BLAST+の12列の表（outfmt 6）をそのまま保存し、11列目にE値が入ります。
+手元のBLAST+のデータベースをそのまま使う場合は `--blast-db` で接頭辞を指定します。
+minimap2のPAFを保存する場合は `-x sr --raw` または `-x map-ont --raw` を指定します。
+ペアエンドやスプライスを考慮する場合は、必要な設定でminimap2本体を使ってください。
 
 ```powershell
-.\gpublast.exe route --bundle measured --task blastn --native -q genes.fa -o blast.tsv
-.\gpublast.exe route --bundle measured --task map -x sr -q reads.fq.gz -o short.paf
+.\seqroute.exe blastn -d measured --native -q genes.fa -o blast.tsv
+.\seqroute.exe blastn --blast-db ncbi_genome -q genes.fa -o from-db.tsv
+.\seqroute.exe map -d measured -x sr --raw -q reads.fq.gz -o short.paf
 ```
 
-## CUDA を指定して検索する
+## 既存のGPUBLASTコマンドでCUDAを指定する
+
+従来のスクリプトは同梱の `gpublast` で動かせます。GPU検索だけを使う場合は [gpublast-cuda](https://github.com/light-suzuki/gpublast-cuda) にも独立版があります。
 
 ```powershell
 .\gpublast.exe db build -i genome.fa -o dna.db
@@ -96,8 +128,9 @@ minimap2 の PAF を使う場合は `-x sr` または `-x map-ont` を指定し�
 タスクごとに参照とクエリの種類を合わせ、出力先を分けます。
 
 ```powershell
-.\gpublast.exe bench --task blastp -r proteins.fa -q representative.fa -o measured-aa
-.\gpublast.exe route --task blastp --best-hit --bundle measured-aa -q peptides.fa -o best.tsv
+.\seqroute.exe bench --task blastp -r proteins.fa -q representative.fa -o measured-aa
+.\seqroute.exe -d measured-aa -q peptides.fa -o best.tsv
+.\seqroute.exe -d measured-aa --native -q peptides.fa -o all.tsv
 ```
 
 GPU が選ばれた場合、ヒットがなかったクエリをまとめて BLAST+ で再検索します。
@@ -106,7 +139,7 @@ GPU が選ばれた場合、ヒットがなかったクエリをまとめて BLA
 `native_recovered_rows` は再検索で得た行の番号で、見出しを除いた最初の行を1と数えます。
 GPU が候補から外した対象に、もっと強い一致がある場合は見落とすことがあります。
 更新後は新しいフォルダーで `bench` を実行してください。古い設定での `tblastx` は BLAST+ を使います。
-全ヒットや BLAST+ の統計が必要な場合は、例えば `route --task blastp --blast-db PREFIX -q peptides.fa -o all.tsv` で既存の BLAST+ データベースを指定します。
+既存の BLAST+ データベースを使う場合は、`seqroute blastp --blast-db PREFIX -q peptides.fa -o all.tsv` と指定します。
 
 ## プライマーの向き
 
