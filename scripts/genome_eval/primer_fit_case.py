@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from primer_case import FASTA_SHA256, PANEL_SHA256, fasta, require, sha256
+from primer_case import FASTA_SHA256, PANEL_SHA256, fasta, require, sha256, verify_blast_database
 
 PANEL = "benchmarks/results/2026-09-27-tair10-40-loci.json"
 MODES = ("original", "cuda-fit")
@@ -59,10 +59,7 @@ def verify_inputs(args):
                 high = min(low + 65536, len(sequence))
                 require(reader.fetch(key, low + 1, high).encode() == sequence[low:high],
                         "FASTA index differs from TAIR10")
-    command = [args.blastdbcmd, "-db", args.blast_db, "-dbtype", "nucl", "-entry", "all"]
-    with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
-        matches = fasta(proc.stdout) == reference
-    require(proc.returncode == 0 and matches, "BLAST database differs from TAIR10")
+    verify_blast_database(args.blastdbcmd, args.blast_db, reference)
     return panel
 
 

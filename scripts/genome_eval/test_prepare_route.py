@@ -125,9 +125,10 @@ class Preparation(unittest.TestCase):
               patch.object(prep.subprocess, "run", side_effect=self.run_child),
               patch.object(prep, "time", clock), patch.object(bench, "time", clock),
               patch.object(bench, "versions_of", return_value=VERSIONS),
+              patch.object(prep, "verify_short_map", return_value=0) as short_map,
               patch.object(prep, "verify_local", return_value=0, side_effect=verify_effect) as verify,
               redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO())):
-            self.verify = verify
+            self.verify, self.short_map = verify, short_map
             prep.prepare(self.args)
 
     def test_quick_fresh_processes_calibrate_only_measured_shapes(self):
@@ -165,6 +166,8 @@ class Preparation(unittest.TestCase):
                 local_checks.append(call(self.args.reference, self.args.bundle, self.args.binary,
                                          self.tools["blastn"], profile, report))
         self.assertEqual(self.verify.call_args_list, local_checks)
+        self.short_map.assert_called_once()
+        self.assertEqual(self.short_map.call_args.args[4]["task"], "map")
         with self.assertRaisesRegex(ValueError, "already exists"):
             self.simulate()
 

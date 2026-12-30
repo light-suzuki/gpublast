@@ -14,7 +14,7 @@ if sys.version_info < (3, 10):
     raise SystemExit("The benchmark requires Python 3.10 or newer.")
 
 from calibrate_route import calibrate
-from local_validation import verify_local
+from local_validation import verify_local, verify_short_map
 from route_benchmark import HERE, arguments, batch_sizes, blast_usage_report
 
 
@@ -158,7 +158,10 @@ def prepare(a):
                 summary["search_trials"] += sum(1 for _ in rows)
             for task in tasks:
                 profile, report = calibrate([log], a.bundle, task)
-                if purpose == "local":
+                if purpose == "map":
+                    summary["verification_trials"] += verify_short_map(
+                        a.reference, a.bundle, a.binary, tools, profile, report)
+                else:
                     summary["verification_trials"] += verify_local(
                         a.reference, a.bundle, a.binary, tools["blastn"], profile, report)
                 name = "profile" if task == "map" else task
