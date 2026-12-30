@@ -385,27 +385,38 @@ fn cuda_dp_matches_cpu_dp() {
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires an NVIDIA GPU, driver, and NVRTC"]
+fn cuda_search_rejects_unsupported_sides() {
+    // One anchor with a nonempty extension on each side. Exercise the band
+    // and score limits independently without running a second search on CPU.
+    let flank = "N".repeat(300);
+    let text = format!(">s\n{flank}ACGTACGA{flank}\n");
+    let (_tmp, db) = database(&text);
+    let q = queries(&text);
+    for (band, reward) in [(300, 2), (32, 20_000)] {
+        let mut options = Options {
+            backend: search::Backend::Cuda,
+            mode: Mode::Gapped,
+            word_size: 8,
+            strand: Strand::Plus,
+            keep_contained: true,
+            ..Options::default()
+        };
+        options.gapped.band = band;
+        options.scoring.reward = reward;
+        let error = search::run(&db, &q, &options).unwrap_err();
+        assert!(error.is::<search::CudaExtensionLimit>(), "{error:#}");
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an NVIDIA GPU, driver, and NVRTC"]
 fn cuda_search_matches_cpu_search() {
     for fixture_seed in [1, 2] {
         let (genome, query_text) = fixture(fixture_seed);
         let (_tmp, db) = database(&genome);
         let q = queries(&query_text);
-        let mut grid = option_grid();
-        // Sides wider than the kernel, and scores beyond i32, run on the CPU.
-        let mut wide = grid[0].clone();
-        wide.gapped.band = 300;
-        grid.push(wide);
-        let mut big = grid[2].clone();
-        big.scoring = Scoring {
-            reward: 20000,
-            penalty: 30000,
-            gap_open: 50000,
-            gap_extend: 20000,
-            x_drop: 20,
-        };
-        big.gapped.x_drop = Some(1_000_000);
-        grid.push(big);
-        for options in grid {
+        for options in option_grid() {
             let cpu = search::run(&db, &q, &options).unwrap();
             let cuda = search::run(
                 &db,
@@ -423,9 +434,7 @@ fn cuda_search_matches_cpu_search() {
             );
             assert_eq!(cpu.hits, cuda.hits, "{label}");
             assert_eq!(cpu.stats.extensions, cuda.stats.extensions, "{label}");
-            if options.gapped.band == 300 || options.scoring.reward == 20000 {
-                assert!(cuda.stats.dp_cpu_fallback.unwrap() > 0, "{label}");
-            }
+            assert_eq!(cuda.stats.dp_cpu_fallback, Some(0), "{label}");
             // `auto` forced onto the device for DP only, and for both stages.
             for (scan_bases, scan) in [(u64::MAX, "cpu"), (0, "cuda")] {
                 let auto = search::run(

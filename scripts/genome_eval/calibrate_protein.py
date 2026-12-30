@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 
-from prepare_route import REPEATS, thread_candidates, tool_path, write_json
+from prepare_route import thread_candidates, timing_repeats, tool_path, write_json
 from route_benchmark import blast_usage_report, digest
 
 
@@ -131,7 +131,7 @@ def preflight(a):
             or not gpu.get("name") or any(type(gpu.get(k)) is not int for k in ("free_bytes", "total_bytes"))
             or not 0 < gpu["free_bytes"] <= gpu["total_bytes"]
             or type(rate) not in (float, int) or not math.isfinite(rate) or rate <= 0):
-        raise ValueError("missing or inconsistent CUDA measurements from gpublast doctor --bench")
+        raise ValueError("missing or inconsistent CUDA measurements from doctor --bench")
     return tools, versions, gpu
 
 
@@ -272,7 +272,7 @@ def choose_threads(a, tool, train):
     probe = train[:16]
     write_panel(a.bundle / query, probe)
     trials = {n: [] for n in candidates}
-    for i in range(REPEATS):
+    for i in range(timing_repeats(a)):
         offset = i % len(candidates)
         for n in candidates[offset:] + candidates[:offset]:
             cmd = arguments(a.task, tool, query, n)
@@ -325,8 +325,9 @@ def measure(a, tool, subjects, profile, log, label, panel):
     winners = {}
     rescues = []
     peak = 0
-    stable = True
-    for i in range(REPEATS):
+    repeats = timing_repeats(a)
+    stable = True if repeats > 1 else None
+    for i in range(repeats):
         for engine in (("cuda", "native") if i % 2 else ("native", "cuda")):
             cuda = engine == "cuda"
             run = f"{prefix}-{engine}-{i}"
@@ -379,7 +380,7 @@ def decide(cases, panel, max_count, free, *, exact_count=False):
     reasons = []
     for row in cases:
         times = row["median_ms"]
-        if not row["stable_top_hits"]:
+        if row["stable_top_hits"] is False:
             reasons.append(row["query"] + ": unstable best hits")
         if min(row["native_positives"], row["cuda_positives"]) < 8:
             reasons.append(row["query"] + ": fewer than eight positive queries")
@@ -429,6 +430,9 @@ def check_boundary(upper, lower, combined, free):
 
 def prepare(a):
     tools, versions, gpu = preflight(a)
+    repeats = timing_repeats(a)
+    if repeats == 1:
+        print("Timing each condition once. Repeatability of top hits will not be checked.", file=sys.stderr)
     reporting = blast_usage_report()
     dna = a.task in ("tblastn", "tblastx")
     source, original = digest(a.reference), digest(a.query)
@@ -452,7 +456,7 @@ def prepare(a):
                    input_queries=count, unique_queries=distinct, sampled_queries=2*len(train), subjects=len(subjects),
                    profile="protein-profile.json", tools=versions, hardware=gpu, threads=threads["selected"],
                    thread_calibration=threads, blast_usage_report=reporting, single_search_per_process=True,
-                   search_trials=0, evaluations=[])
+                   timing_repeats=repeats, search_trials=0, evaluations=[])
     upper = len(train) * 2
     with (a.bundle / "runs.jsonl").open("x", encoding="utf-8") as log:
         for size in counts(len(train), a.grid):
@@ -466,7 +470,7 @@ def prepare(a):
             upper = size - 1
             profile["decisions"].append(decision)
             summary["evaluations"].append(report)
-            summary["search_trials"] += 2 * REPEATS * len(cases)
+            summary["search_trials"] += 2 * repeats * len(cases)
         # Odd counts and duplicates can put the representative batch outside
         # the sampled range. Certify only that extra count, never the gap.
         if 2*len(train) < count <= MAX_QUERIES:
@@ -480,7 +484,7 @@ def prepare(a):
             decision, report = decide(checks, whole, count, gpu["free_bytes"], exact_count=True)
             profile["decisions"].append(decision)
             summary["evaluations"].append(report)
-            summary["search_trials"] += 2 * REPEATS
+            summary["search_trials"] += 2 * repeats
     # The original-count decision also includes the three independent checks.
     measured = {c["query"]: c for report in summary["evaluations"] for c in report["cases"]}
     rescues = [r for c in measured.values() for r in c["rescues"]]
@@ -516,6 +520,8 @@ def main():
     parser.add_argument("--query", type=Path, required=True,
                         help="FASTA with at least 16 distinct representative queries, optionally gzipped")
     parser.add_argument("--bundle", type=Path, required=True, help="new directory")
+    parser.add_argument("--once", action="store_true",
+                        help="time each engine and thread count once, skipping repeatability checks")
     threads = parser.add_mutually_exclusive_group()
     threads.add_argument("--threads", type=int)
     threads.add_argument("--available-threads", type=int, help=argparse.SUPPRESS)

@@ -167,6 +167,9 @@ class ProteinCalibration(unittest.TestCase):
                 self.assertEqual(self.profile["hardware"], dict(self.doctor["gpu"], subject_bytes=48))
                 self.assertEqual(self.summary["hardware"], self.profile["hardware"])
                 self.assertEqual(self.profile["reference_sha256"], cp.digest(self.args.reference))
+                self.assertEqual(self.summary["timing_repeats"], 3)
+                for case in self.summary["evaluations"][0]["cases"]:
+                    self.assertIs(case["stable_top_hits"], True)
                 self.assertEqual(self.summary["search_trials"], 18)
                 self.assertEqual(self.summary["rescue_trials"], 0)
                 self.assertEqual(self.summary["search_processes"], 18)
@@ -187,6 +190,57 @@ class ProteinCalibration(unittest.TestCase):
                         self.assertEqual(report[sha], cp.digest(self.args.bundle / report[src]))
                 with self.assertRaisesRegex(ValueError, "already exists"):
                     self.simulate()
+
+    def test_once_keeps_every_panel_and_probes_each_thread_count_once(self):
+        self.args.once = True
+        self.args.threads, self.args.available_threads = None, 8
+        self.args.query.write_text(fasta(67))
+        for grid, expected in (("quick", 8), ("full", 14), ("extended", 20)):
+            with self.subTest(grid=grid):
+                self.args.grid = grid
+                self.args.bundle = self.root / grid
+                self.calls.clear()
+                self.probes.clear()
+                rows = self.simulate()
+                self.assertEqual((rows[-1]["min_count"], rows[-1]["max_count"]), (67, 67))
+                self.assertTrue(all(row["engine"] == "cuda" for row in rows))
+                self.assertEqual(self.probes, [1, 4, 8])
+                self.assertEqual(self.profile["threads"], 4)
+                self.assertEqual(self.summary["timing_repeats"], 1)
+                self.assertEqual(self.summary["search_trials"], expected)
+                self.assertEqual(self.summary["search_processes"], expected)
+                self.assertEqual(len(self.calls), expected)
+                self.assertEqual(len(set(self.calls)), expected)
+                self.assertTrue(all(name.endswith("-0.tsv") for name in self.calls))
+                for item in self.summary["evaluations"]:
+                    for case in item["cases"]:
+                        self.assertIsNone(case["stable_top_hits"])
+                        self.assertEqual(case["trials_ms"], {"cuda": [80], "native": [100]})
+
+    def test_once_still_charges_rescue_and_rejects_disagreement_on_any_split(self):
+        self.args.once = True
+
+        def change(name, stats, rows):
+            rows.pop()
+            stats["emitted_hits"] -= 1
+            if name == "test-8-cuda-0.tsv":
+                rows[0] = rows[0].replace("ref.1", "ref-2")
+
+        self.change = change
+        for task in cp.TASKS:
+            with self.subTest(task=task):
+                self.args.task = task
+                self.args.bundle = self.root / task
+                self.calls.clear()
+                row, = self.simulate()
+                self.assertEqual(row["engine"], "native")
+                self.assertEqual(len(self.calls), 9)
+                self.assertEqual(self.summary["search_trials"], 6)
+                self.assertEqual(self.summary["rescue_trials"], 3)
+                self.assertEqual(self.summary["search_processes"], 9)
+                review, = self.summary["evaluations"]
+                self.assertIn("test-8.fa: different best hit", review["reasons"][0])
+                self.assertEqual(review["minimum_saving_ms"], 15)
 
     def test_mean_length_rounds_outward_in_untranslated_units(self):
         self.args.task = "blastx"

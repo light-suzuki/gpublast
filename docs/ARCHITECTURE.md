@@ -247,8 +247,20 @@ packs the operations to 2 bits, and only those bits cross PCIe, into page-locked
 host memory. The host checks every result (status, endpoints within the side,
 operation counts consistent with the endpoints) before using it.
 
-Sides wider than the kernel band, or whose values could leave i32, run on the
-CPU (`dp_cpu_fallback` counts them); the rest of the wave is unchanged.
+The default CUDA path scores ungapped anchors on the GPU before DP.
+`select_anchors` reads the sorted seeds in tiles of at most 1,048,576 rows.
+Compact rows use eight bytes and wide rows use 24. The first thread on each
+diagonal computes the first maximum on each side and skips covered seeds,
+including those covered by a score below the trigger. The host sorts the
+accepted anchors before gapped extension. The memory plan accounts for
+the tile, block descriptors, subject boundaries and query copy.
+
+A diagonal longer than one tile, a required side wider than the kernel
+band or an unsafe i32 score range produces `CudaExtensionLimit`. Covered
+speculative work is discarded before testing that limit. Direct CUDA
+search stops, while the router switches to its external engine and records
+`cuda_extension_limit`. A successful wave still reports `dp_cpu_fallback`
+as zero for compatibility.
 `--gapped-dp auto` (default) uses the device with the CUDA backend and the
 sequential CPU loop otherwise. `cpu` forces the sequential loop, and
 `cpu-waves` runs the wave executor with CPU DP (for testing the executor

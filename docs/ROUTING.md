@@ -54,11 +54,18 @@ Use a CUDA build and an uncompressed genomic FASTA with at least one contig long
 
 `bench` checks the tools and reads `doctor --json` before building indexes. It needs a working NVIDIA driver and either embedded PTX or a compatible NVRTC installation. For a source checkout, build with `cargo build --locked --release --features cuda`. Use an unused output directory and allow space for the indexes, sampled queries and search tables. The selected directory should stay on the drive you want to measure.
 
-The default `--quick` run tests two batches on each of two independent panels. The 150-base panel contains 59 known origins and 5 negative controls. The 1,000-base panel contains 12 known origins and 4 negative controls. Every measured search starts a fresh process, performs one search and exits. No database stays resident in a search server. With all candidates available, three repetitions per engine and batch give 132 timed searches (84 for mapping and 48 for local search). The thread comparison and additional accuracy checks are counted separately. An OS file cache can still affect read times.
+The default `--quick` run tests two batches on each of two independent panels. The 150-base panel contains 59 known origins and 5 negative controls. The 1,000-base panel contains 12 known origins and 4 negative controls. Every measured search starts a fresh process, performs one search and exits. No database stays resident in a search server. The OS file cache can still affect read times.
 
-A known CUDA capacity failure retires the candidate. The report records `capacity_rejected` with a reason for each affected batch (seed count, seeds on one strand, insufficient VRAM or a truncated output). A failed full accuracy panel rules out that candidate for the entire length. Other valid engines remain eligible. Unrecognized errors, inconsistent data and timeouts stop calibration. The time limit per search in the genome comparison is 7,200 seconds for BLAST+ and 600 seconds for the other tools.
+| Quick setup with all candidates available | Mapping searches | Local searches | Total |
+| --- | ---: | ---: | ---: |
+| `seqroute bench --once -r genome.fa -o ref` | 28 | 16 | 44 |
+| `seqroute bench -r genome.fa -o ref` | 84 | 48 | 132 |
 
-By default, the benchmark also compares one thread, half the logical CPUs available to GPUBLAST (rounded up), and all available logical CPUs. Duplicate counts are removed. Each candidate runs BLAST+ blastn and minimap2 sr three times on the 1 kb training batch. The smallest sum of the two median times wins, with ties going to fewer threads. The selected count applies to all calibration searches and subsequent routed queries. This samples two external engines on one workload. To use a fixed count and skip the comparison, add `-t 8`.
+Thread comparisons and additional accuracy checks count separately. With `--once`, each engine and thread setting runs once per timing batch on any grid. The same accuracy panels and thresholds apply. A single trial cannot measure repeatability, and background load may affect close decisions. Use the default three timings for a more stable result. Check `timing_repeats` in `bench-summary.json` to see which mode ran.
+
+A known CUDA capacity failure retires the candidate. The report records `capacity_rejected` with a reason for each affected batch (seed count, seeds on one strand, a CUDA extension limit, insufficient VRAM or a truncated output). A failed full accuracy panel rules out that candidate for the entire length. Other valid engines remain eligible. Unrecognized errors, inconsistent data and timeouts stop calibration. The time limit per search in the genome comparison is 7,200 seconds for BLAST+ and 600 seconds for the other tools.
+
+By default, the benchmark also compares one thread, half the logical CPUs available to GPUBLAST (rounded up), and all available logical CPUs. Duplicate counts are removed. Each candidate runs BLAST+ blastn and minimap2 sr three times on the 1 kb training batch, or once with `--once`. The smallest sum of the two median times wins, with ties going to fewer threads. The selected count applies to all calibration searches and subsequent routed queries. This samples two external engines on one workload. To use a fixed count and skip the comparison, add `-t 8`.
 
 Quick profiles apply only to a measured query count with all lengths between the minimum and maximum actually seen for that count. Small insertions and deletions can shift a sampled length by a few bases. A different batch uses BLAST+ by default. Use the larger grids below for a wider range of workloads.
 
@@ -105,9 +112,11 @@ failure. For a forced preset it verifies gzip integrity concurrently with
 mapping, without extracting the reads to disk. An uncompressed file goes
 directly to the native parser. This is not a general input validator.
 GPU admission checks use the device actually visible at execution.
-A seed limit, insufficient VRAM or incomplete CUDA output can trigger
+A seed or extension limit, insufficient VRAM or incomplete CUDA output can trigger
 the external alternative. Check the executed plan's `engine`, `reason`
-and `format` even after a successful dry run.
+and `format` even after a successful dry run. On the `seqroute` command, add
+`--explain` to see the same decision, reason and timing in plain text. The
+default JSON format remains available to callers that omit this flag.
 
 The input does not reveal whether a DNA query should be translated. Request a translated task explicitly. For blastx or blastp supply a protein database with `--blast-db`. For tblastn and tblastx use a nucleotide database. Supplying `--blast-db` or `--native` bypasses classification for named BLAST+ tasks. Use that path for BLAST E-values, HSPs, bit scores or pipelines that require outfmt 6. GPUBLAST has independent scoring and thresholds. PAF target intervals start at zero and exclude their end. The other two tables use one-based inclusive coordinates.
 
@@ -134,7 +143,7 @@ The full grid measures 12 length/count pairs and the extended grid measures 23. 
 | 3,000 | 1, 16, 36 | 1, 16, 32, 36 | 32 + 4 |
 | 10,000 | — | 1, 4, 8, 12 | 8 + 4 |
 
-The 10 kb sample is small. Check it against your data before relying on a decision. The short 10 kb batches keep the total bases close to the 3 kb panel. Large repetitive references can still exceed the seed or memory budget. Preparation stops on failed searches. The standard grid remains available without `--extended`. When using `route_benchmark.py` directly, pass `--extended` both when building a new bundle and when timing it.
+The 10 kb sample is small. Check it against your data before relying on a decision. The short 10 kb batches keep the total bases close to the 3 kb panel. Large repetitive references can still exceed the seed or memory budget. Known CUDA limits remove that candidate. Other search failures stop preparation. The standard grid remains available without `--extended`. When using `route_benchmark.py` directly, pass `--extended` both when building a new bundle and when timing it.
 
 Recalibrate after changing computer, program versions, reference or thread count. The CLI checks the reference and index manifest against the profile and checks index sizes and modification times. The benchmark verifies the executable versions and index hashes before timing. Per-query classification skips rehashing files and launching external version probes. Use `--profile` for a different calibration of the same bundle.
 
@@ -156,7 +165,7 @@ The hardware snapshot records the driver, a pageable host-to-device copy test an
 
 Before executing a CUDA decision the router checks the GPU model, total VRAM and current free VRAM in the same process that runs the search. The actual search also checks the allocation plan for the input. A plan printed without `-o` does not reserve or probe the device. If an optional `current-hardware.json` is empty or unreadable, the router selects an external command and reports `hardware_probe_failed`. The original calibration must still be valid.
 
-If the device changes, CUDA is unavailable or VRAM is insufficient, the router uses the fastest external engine on the validation batch among those passing the applicable accuracy checks. The same fallback applies to truncated GPU output or a reported CPU fallback for gapped DP. For `map`, the alternative can be either minimap2 preset or either BLAST+ task. For local search it can only be the requested BLAST+ task. If no external engine passes the checks, `fallback_engine` is null and the default mapping fallback is blastn. The JSON fields `engine` and `format` describe the actual output, which may differ from the initial `calibrated_engine`.
+If the device changes, CUDA is unavailable or VRAM is insufficient, the router uses the fastest external engine on the validation batch among those passing the applicable accuracy checks. The same fallback applies to truncated GPU output and CUDA extension limits. If a diagonal contains more than 1,048,576 seeds, or a required DP side exceeds the band or score range, the router reports `cuda_extension_limit` and hands the entire file to the external engine. For `map`, the alternative can be either minimap2 preset or either BLAST+ task. For local search it can only be the requested BLAST+ task. If no external engine passes the checks, `fallback_engine` is null and the default mapping fallback is blastn. The JSON fields `engine` and `format` describe the actual output, which may differ from the initial `calibrated_engine`.
 
 An installed driver may initialize the GPU and still fail to load the
 embedded PTX. When a driver reports an unsupported PTX version, no binary
@@ -165,7 +174,7 @@ for the device, or a missing or disabled JIT compiler, `route` records
 kernel execution errors still stop the search. Explicit CUDA calls also
 report errors directly.
 
-If storage or the GPU link changes, refresh the measurements before a new batch of jobs:
+If storage or the GPU link changes, refresh the measurements before a new batch of jobs. Move any earlier `current-hardware.json` aside first.
 
 ```sh
 python3 scripts/genome_eval/hardware.py --bundle plants --output plants/current-hardware.json
@@ -176,7 +185,9 @@ To update transfer speed alone, save the output of
 instead. This leaves the measured database read time unchanged. The same
 doctor command works with [protein calibration](PROTEIN.md).
 
-This writes a new file. With a validated alternative, the router compares the increase in database read time and estimated upload time against the smallest CUDA lead over eligible external engines across both panels. When the extra cost reaches that lead, the router switches to the measured external alternative and reports `transfer_cost`. The estimate uses the packed bases and ambiguity bits sent to the GPU and counts only increases, to avoid adding the original transfer twice. Recalibrate for a lasting change or a different GPU. No bandwidth test runs on the per-query path.
+The router compares the increase in database read time and estimated upload time against the smallest CUDA lead over eligible external engines across both panels. When that extra cost reaches the measured lead, SeqRoute switches to the external alternative and reports `transfer_cost`. The upload estimate includes the packed bases, ambiguity bits and the larger of the two timing panels' uploads for ungapped extension at the matching length, count and engine. This last term includes every seed tile. Total traffic can exceed peak VRAM. Only the increase in estimated time is charged because the original timings already include transfers.
+
+A plan's `calibrated_anchor_h2d_bytes` is the measured amount used in the estimate. After a CUDA DNA search, `anchor_h2d_bytes` gives the actual amount for that file. Recalibrate for a lasting change or a different GPU. The router runs no bandwidth test during selection.
 
 ### What the measurements mean
 

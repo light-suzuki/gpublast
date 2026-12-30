@@ -119,6 +119,7 @@ def verify_local(reference, bundle, binary, blastn, profile, report):
                 row.update(engine=task, required_bytes=0)
                 row.pop("fallback_engine", None)
                 row.pop("advantage_ms", None)
+                row.pop("anchor_h2d_bytes", None)
             for entry in report["comparison"]:
                 if entry["length"] == length and entry["selected"] == gpu:
                     entry.update(provisional=gpu, selected=task, rejection=reason)
@@ -191,6 +192,7 @@ def verify_short_map(reference, bundle, binary, tools, profile, report):
             entry.update(provisional=original, rejection=rejected.get(original, "reselected"))
         row.pop("advantage_ms", None)
         row.pop("fallback_engine", None)
+        row.pop("anchor_h2d_bytes", None)
         row.update(decision)
     report["short_read_check"] = dict(**inputs, output_sha256=hashes, metrics=metrics, ms=elapsed,
                                       required_bytes=budgets, eligible=sorted(passed), rejected=rejected)

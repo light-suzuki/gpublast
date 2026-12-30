@@ -1,6 +1,6 @@
 # SeqRoute
 
-**0.10.0-alpha.1** · [Downloads](https://github.com/light-suzuki/seqroute/releases) · [日本語の使い方](docs/QUICKSTART.ja.md) · [CUDA-only project](https://github.com/light-suzuki/gpublast-cuda)
+**0.10.0-alpha.2** · [Downloads](https://github.com/light-suzuki/seqroute/releases) · [日本語の使い方](docs/QUICKSTART.ja.md) · [CUDA-only project](https://github.com/light-suzuki/gpublast-cuda)
 
 SeqRoute measures CUDA GPUBLAST, BLAST+ and minimap2 on your machine.
 Give it a reference directory and a query file. It chooses an engine for
@@ -16,24 +16,46 @@ genome FASTA containing a contig longer than 100 kb. Use a fresh output
 directory on the drive where you plan to search.
 
 ```sh
-seqroute bench -r genome.fa -o ref
-seqroute -d ref -q reads.fq.gz -o positions.tsv
+seqroute bench --once -r genome.fa -o ref
+seqroute -d ref -q ref/test-150-64.fa --explain
+seqroute -d ref -q ref/test-150-64.fa -o positions.tsv
 ```
 
-Omit `-o` to see the plan without searching. After a search, the JSON
-summary gives `provider`, `engine`, `reason`, `format`, `planning_us` and
-`total_ms`. A plan can change at runtime, for example if GPU memory is
-busy. Files are never overwritten. Use `seqroute search --help` for options.
+The first command prepares indexes and measures each candidate once per
+batch. Omit `--once` for three timings per batch and a check for repeatable
+results. Both modes keep separate training and validation panels. Large
+genomes can still take time to index and search. Supply `-t 8` to use eight
+threads and skip the thread comparison.
+
+The example uses a 64-query file generated during quick setup. Replace it
+with your FASTA or FASTQ for real searches. Quick setup measures only the
+64-query and 16-query batches [described below](#what-the-benchmark-covers).
+Other counts use BLAST+ by default. For a large file of short reads,
+`seqroute map -d ref -q reads.fq.gz -x sr -o reads.tsv` selects minimap2 directly.
+
+Omit `-o` to see the plan without searching. With `-o`, the report shows
+what ran, including any switch caused by GPU memory or alignment limits.
+Add `--explain` to either command for a short explanation. The default
+report is JSON. It includes `provider`, `engine`, `reason`, `format` and
+`planning_us`, plus `total_ms` after a search. The report format does not
+affect the result file. Files are never overwritten. Use `seqroute search --help` for options.
 
 | Goal | Command |
 | --- | --- |
 | Place independent reads on the reference | `seqroute -d ref -q reads.fa -o positions.tsv` |
 | Find local matches | `seqroute blastn -d ref -q genes.fa -o hits.tsv` |
 | Find matches between closely related DNA sequences | `seqroute megablast -d ref -q genes.fa -o similar.tsv` |
+| Screen primer pairs on CUDA | `seqroute primers -d ref -q pairs.tsv -o products.tsv` |
 | Get the original BLAST+ hits and E-values | `seqroute blastn -d ref -q genes.fa --native -o ncbi.tsv` |
 | Keep minimap2 PAF for independent reads | `seqroute map -d ref -q reads.fq.gz -x sr --raw -o reads.paf` |
 | Use a prebuilt BLAST+ database without calibration | `seqroute blastp --blast-db proteins -q peptides.fa -o ncbi-aa.tsv` |
-| Check the GPU, free VRAM and transfer speed | `seqroute doctor --bench` |
+| Check the GPU, free VRAM and transfer speed | `seqroute doctor -d ref --bench` |
+
+`doctor` works without `-d` for a quick device check. Give it the same
+directory as a search to estimate reference transfer time. It reports the
+fixed buffer budget for DNA or the largest VRAM requirement among selected
+CUDA batches for a protein search. These figures exclude CUDA context
+overhead. The transfer estimate excludes disk I/O.
 
 The default DNA TSV has a header and ten columns. Query and subject spans
 are one-based, inclusive and ascending. The strand column gives their
@@ -43,6 +65,24 @@ different scales. `--raw` keeps the selected DNA engine's native format.
 `--native` bypasses the classifier and writes BLAST+ outfmt 6 with the
 E-value in column 11. Use a BLAST task when local alignments matter, since
 placement and local search have different quality criteria.
+
+### Primer pairs
+
+`seqroute primers` uses the CUDA scan directly. It reads a measured genome
+directory or a GPUBLAST nucleotide database. Supply a table with one pair
+per line, with the name, forward sequence and reverse sequence separated
+by tabs. The plan distinguishes input pairs from the reactions tested
+across up to four orientations.
+
+```sh
+seqroute primers -d ref -q pairs.tsv --explain
+seqroute primers -d ref -q pairs.tsv -o products.tsv --summary summary.tsv
+```
+
+Use `--input-orientation as-supplied` to keep just the supplied orientation.
+For a column written from 3′ to 5′, add `--written-3to5 F` or
+`--written-3to5 R`. This command requires CUDA. For site tables or
+other settings see [primer options](docs/PRIMER_ORIENTATION.md).
 
 ### Proteins and translated searches
 
@@ -73,9 +113,14 @@ The benchmark times fresh processes, including index loading, GPU transfer
 and output. The OS may cache files. A candidate must pass the relevant
 accuracy checks. Placement compares known locations and strands. Local
 search checks coverage of BLAST+ alignments. If a CUDA candidate exceeds
-a known seed, memory or hit limit, setup records the failure and considers
-the remaining candidates. SeqRoute never selects a CPU version of GPUBLAST.
-Run `bench` in a new directory after an upgrade.
+a known seed, extension, memory or hit limit, setup records the failure and
+considers the remaining candidates. In a routed DNA search, CUDA scans for
+seeds, scores ungapped extensions and performs banded alignment. If a
+required alignment exceeds the kernel limits, SeqRoute runs the external
+engine for the whole file. It never selects a CPU version of GPUBLAST.
+After an upgrade or a change of PC, run `seqroute bench -r genome.fa -o ref-new`
+on the target drive and use `-d ref-new`. The saved plan cannot detect
+changes in CPU speed or storage performance on its own.
 
 [Routing rules and calibration](docs/ROUTING.md) · [Earlier measurements](docs/PERFORMANCE_0_9.md)
 

@@ -402,7 +402,11 @@ fn main() -> Result<()> {
         Command::Session(args) => session::run(args),
         Command::Route(args) => route::run(args),
         Command::Search(args) => run_search(*args),
-        Command::Primer(args) => run_primer(*args),
+        Command::Primer(args) => {
+            let report = run_primer(*args, true)?;
+            eprintln!("{report}");
+            Ok(())
+        }
         Command::PrimerFit(args) => primer_fit::run(args),
         Command::Enzymes => {
             println!("name\tsite");
@@ -653,6 +657,19 @@ fn search_and_write(
     Ok(())
 }
 
+fn nucleotide_root(db: &Path) -> Result<PathBuf> {
+    if db.join("protein-profile.json").try_exists()? {
+        bail!("a nucleotide database is required");
+    }
+    if db.join("bundle.json").try_exists()? || db.join("gp/manifest.json").try_exists()? {
+        if db.join("manifest.json").try_exists()? {
+            bail!("ambiguous reference directory. Specify the database inside it explicitly");
+        }
+        return Ok(db.join("gp"));
+    }
+    Ok(db.to_owned())
+}
+
 fn db_label(spec: &str) -> (String, PathBuf) {
     if let Some((label, path)) = spec.split_once('=') {
         if !label.is_empty() && !label.contains(['/', '\\']) {
@@ -722,7 +739,7 @@ impl PrimerArgs {
     }
 }
 
-fn run_primer(args: PrimerArgs) -> Result<()> {
+fn run_primer(args: PrimerArgs, log_databases: bool) -> Result<serde_json::Value> {
     let (site_rules, pcr_rules) = primer_rules(&args)?;
     if args.summary.is_none()
         && args.out.is_none()
@@ -794,7 +811,9 @@ fn run_primer(args: PrimerArgs) -> Result<()> {
             }
         }
         r.stats.load_seconds = load_seconds;
-        eprintln!("{}", serde_json::to_string(&r.stats)?);
+        if log_databases {
+            eprintln!("{}", serde_json::to_string(&r.stats)?);
+        }
         reports.push(r);
     }
     if let (Some(file), Some(path)) = (context_file, &args.site_context) {
@@ -898,7 +917,7 @@ fn finish_primer(
     site_rules: SiteRules,
     pcr_rules: PcrRules,
     start: Instant,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     if let Some(path) = &args.locus_summary {
         let resolution = locus::Resolution {
             gap: usize::try_from(args.gel_gap)?,
@@ -950,6 +969,5 @@ fn finish_primer(
             Ok(())
         })?;
     }
-    eprintln!("{}", serde_json::to_string(&report)?);
-    Ok(())
+    Ok(report)
 }

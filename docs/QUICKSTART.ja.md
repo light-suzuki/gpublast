@@ -4,9 +4,14 @@
 次からは `-d` に測定したフォルダー、`-q` に調べる配列、`-o` に結果の保存先を指定します。
 
 ```powershell
-.\seqroute.exe bench -r genome.fa -o measured
-.\seqroute.exe -d measured -q reads.fq.gz -o positions.tsv
+.\seqroute.exe bench --once -r genome.fa -o measured
+.\seqroute.exe -d measured -q measured/test-150-64.fa --explain
+.\seqroute.exe -d measured -q measured/test-150-64.fa -o positions.tsv
 ```
+
+この例では、測定時に作った64本の試験用配列を使います。手元の配列を調べるときは `-q` の後ろをそのファイル名に替えてください。簡易測定で試すのは約150塩基を64本、約1,000塩基を16本の2条件です。本数が違うとBLAST+で検索します。大量の短いリードをminimap2に直接渡す場合は `seqroute map -d measured -q reads.fq.gz -x sr -o reads.tsv` を使えます。
+
+`--once` を付けると、各条件の処理時間を1回ずつ測ります。最初の2条件ですべての候補を測れる場合、速度を比べる検索は132回から44回に減ります。スレッド数の比較と精度の追加試験は別に行います。1回の測定では結果の再現性や時間のばらつきを確認できません。差が小さい場合は `--once` を省き、通常の3回測定を使ってください。
 
 [配布ページ](https://github.com/light-suzuki/seqroute/releases)から Windows x86-64 用の ZIP か Linux x86-64 用の tar.gz を選んで展開してください。
 以下は Windows の PowerShell で展開先から実行する例です。Linux と WSL2 Ubuntu では `.\seqroute.exe` を `./seqroute` に置き換えます。
@@ -17,6 +22,7 @@ Linux 版は glibc を使います。検索オプションは `seqroute search -
 | ゲノム上のどこに由来するか | `seqroute -d measured -q reads.fa -o positions.tsv` | CUDA版GPUBLAST、BLAST+、minimap2 |
 | 部分的に似た区間がどこにあるか | `seqroute blastn -d measured -q genes.fa -o local.tsv` | CUDA版GPUBLAST、BLAST+ |
 | よく似た塩基配列を探す | `seqroute megablast -d measured -q genes.fa -o close.tsv` | CUDA版GPUBLAST、BLAST+ |
+| プライマーの組ごとに増幅候補を探す | `seqroute primers -d measured -q pairs.tsv -o products.tsv` | CUDA版GPUBLAST |
 | BLAST+のE値や全ヒットを確認する | `seqroute blastn -d measured --native -q genes.fa -o ncbi.tsv` | BLAST+ |
 | タンパク質や翻訳産物で最上位の配列を探す | `seqroute -d measured-aa -q peptides.fa -o best.tsv` | CUDA版GPUBLAST、BLAST+ |
 
@@ -33,6 +39,8 @@ CUDA 検索には対応する NVIDIA ドライバーが必要です。配布用�
 `doctor` は現在の CUDA デバイスの名前と空き VRAM を表示します。取得できる環境では PCIe の世代とレーン数も表示します。
 `--bench` で測るのは、メインメモリから GPU へコピーするときの速度です。SSD から読み出す時間は含みません。
 
+測定後は `seqroute doctor -d measured --bench` で、参照データをGPUに送る時間の目安も確認できます。ゲノムのフォルダーを指定すると、固定のバッファに必要なVRAMの容量を表示します。タンパク質や翻訳検索のフォルダーを指定すると、測定時にCUDAを選んだ条件のうち、必要な容量が最も大きかったものを表示します。
+
 ## 最初に一度測って、自動で選ぶ
 
 塩基配列の自動選択には64ビット版の Python 3.10 以降、BLAST+、minimap2 と CUDA を使います。
@@ -41,18 +49,20 @@ CUDA 検索には対応する NVIDIA ドライバーが必要です。配布用�
 
 ```powershell
 .\seqroute.exe bench -r genome.fa -o measured
-.\seqroute.exe -d measured -q reads.fq.gz
+.\seqroute.exe -d measured -q reads.fq.gz --explain
 .\seqroute.exe -d measured -q reads.fq.gz -o positions.tsv
 .\seqroute.exe blastn -d measured -q genes.fa -o hits.tsv
 ```
 
 1. `bench` が参照用の索引を作り、CPU のスレッド数を変えて処理時間を測ります。最初は 150 塩基を64本、1,000塩基を16本の2条件で測ります。`--full` は12条件、`--extended` は23条件です。
-2. `-o` を省くと実行計画だけを表示します。指定すると検索を実行し、実際に使ったソフト名を `provider`、設定を `engine`、選択理由を `reason`、出力形式を `format` に記録します。保存先には新しい名前を指定してください。
+2. `-o` を省くと実行計画だけを表示します。指定すると検索して結果を保存します。保存先には新しい名前を指定してください。
 3. `map` はリードの由来位置を調べます。`blastn` と `megablast` は副次的な局所一致も評価して選びます。クエリの長さや本数が測定範囲を外れると、通常は BLAST+ に戻ります。`blastn-short` の自動経路は BLAST+ です。
 
-最初の2条件では、測った本数と各条件で観測した長さの範囲に限って自動選択します。
-検索中にGPUの空きメモリが不足した場合などは、結果を保存する前に別の検索先に切り替えます。
-測定中にGPUの候補数やメモリ、ヒット数が上限に達した場合は、対象の方法を候補から外します。理由は検証記録の `capacity_rejected` で確認できます。
+`--explain` を付けると、選んだソフトと理由、判定にかかった時間を英語で表示します。検索後は実際に使ったソフトと所要時間が分かります。省くと同じ情報をJSONで返します。`provider` はソフト名、`engine` は検索方法、`reason` は選択理由です。表示を変えても検索結果のファイルは変わりません。
+
+最初の2条件では、測った本数と各条件で観測した長さの範囲に限って自動選択します。CUDAで塩基配列を検索するときは、一致する短い配列を探し、その前後を照合してから、挿入・欠失を含む整列を計算します。これらの計算はGPUが担当します。
+
+GPUの空きメモリーが足りない場合や、必要な整列がCUDAで扱える範囲を超えた場合は、ファイル全体をBLAST+またはminimap2に渡します。整列が上限を超えたときの `reason` は `cuda_extension_limit` です。初回の測定で候補数、整列、メモリー、ヒット数が上限を超えた場合は、その条件で該当する方法を候補から外します。理由は検証記録の `capacity_rejected` で確認できます。更新後は新しいフォルダーに `bench` の結果を保存してください。
 
 マッピングでは、11、15、28 塩基の一致を起点にする3通りの CUDA 検索を比べます。
 150塩基の試験で blastn 以外の方法が候補に残ると、別の位置から切り出した配列で再確認します。
@@ -125,7 +135,7 @@ minimap2のPAFを保存する場合は `-x sr --raw` または `-x map-ont --raw
 | 塩基配列を翻訳 | 塩基配列を翻訳 | `tblastx` |
 
 最上位の配列と向きが分かればよい場合、普段の入力に近い、互いに異なる16本以上の配列で測定します。
-タスクごとに参照とクエリの種類を合わせ、出力先を分けます。
+タスクごとに参照とクエリの種類を合わせ、出力先を分けます。タンパク質や翻訳検索でも、測定を1回ずつにする場合は `bench` に `--once` を付けます。
 
 ```powershell
 .\seqroute.exe bench --task blastp -r proteins.fa -q representative.fa -o measured-aa
@@ -138,15 +148,23 @@ GPU が選ばれた場合、ヒットがなかったクエリをまとめて BLA
 実行結果の JSON では、`deferred_strand_ties` がこの同点の件数、`cuda_misses` がヒットのなかった件数です。
 `native_recovered_rows` は再検索で得た行の番号で、見出しを除いた最初の行を1と数えます。
 GPU が候補から外した対象に、もっと強い一致がある場合は見落とすことがあります。
-更新後は新しいフォルダーで `bench` を実行してください。古い設定での `tblastx` は BLAST+ を使います。
+パソコンや保存先を変えたときやソフトを更新したときは、新しいフォルダーで `bench` を実行してください。古い設定でのタンパク質検索と翻訳検索には BLAST+ を使います。
 既存の BLAST+ データベースを使う場合は、`seqroute blastp --blast-db PREFIX -q peptides.fa -o all.tsv` と指定します。
 
 ## プライマーの向き
 
+`seqroute primers` は CUDA 専用です。`-d` には `bench` で作ったフォルダーか、GPUBLAST の塩基配列データベースを指定します。入力の組数と、向きを変えて調べる場合の合計数を分けて表示します。
 `pairs.tsv` は1行に組の名前、F、R をタブで区切って書きます。各配列は A、C、G、T の12塩基以上で、通常は5′から3′の順です。
 
 ```powershell
-.\gpublast.exe primer --backend cuda -d dna.db -p pairs.tsv --input-orientation auto --sites sites.tsv --summary reactions.tsv -o products.tsv
+.\seqroute.exe primers -d measured -q pairs.tsv --explain
+.\seqroute.exe primers -d measured -q pairs.tsv -o products.tsv --summary reactions.tsv
+```
+
+既定では向きを変えて最大4通りを調べます。指定した1通りだけを調べるには `--input-orientation as-supplied` を付けます。結合部位を一覧にする場合は、同梱の `gpublast` を使います。
+
+```powershell
+.\gpublast.exe primer --backend cuda -d measured/gp -p pairs.tsv --input-orientation auto --sites sites.tsv --summary pairs-detail.tsv -o products-detail.tsv
 ```
 
 - **書き順**　R の列を3′から5′の順で書いた場合は `--written-3to5 R` を追加します。塩基を置き換えずに文字列を逆順にします。両列なら F と R を別々に指定します。

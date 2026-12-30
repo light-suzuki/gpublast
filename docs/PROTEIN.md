@@ -61,6 +61,10 @@ local directory. Keep that directory private for unpublished data. The
 [calibrator](../scripts/genome_eval/calibrate_protein.py) needs Python 3.10+,
 `makeblastdb`, the matching BLAST+ program and the CUDA executable. It
 tests up to three thread counts unless `-t` specifies one.
+Add `--once` to time each engine and each thread setting once per batch
+on any grid. With two splits and their union this takes six timed
+searches instead of eighteen, plus thread selection and any BLAST+
+rechecks. Use three timings when decisions are close.
 
 * The benchmark samples up to 512 nonredundant queries and balances lengths
   between two independent splits. It measures each split and their union.
@@ -78,8 +82,9 @@ tests up to three thread counts unless `-t` specifies one.
   subject strands. A higher scoring match or a different winning subject
   supersedes earlier ties. Timing includes preparing and searching the batch.
   Direct searches keep their existing frame selection and do not invoke BLAST+.
-* Each panel must have stable top results in three fresh runs, at least
-  eight positives, identical top subject IDs, strand directions and
+* The default compares top results across three fresh runs. A single
+  run with `--once` cannot check repeatability. In both modes each
+  panel needs at least eight positives, identical top subject IDs, strand directions and
   no-hit decisions, sufficient free VRAM and at least 5% time savings
   against the native median. CUDA must find hits itself. A failed boundary
   measurement rules out that count. See `bench-summary.json` for rejected

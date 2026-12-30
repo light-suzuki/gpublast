@@ -5,7 +5,8 @@ import statistics
 import subprocess
 import time
 from pathlib import Path
-from route_benchmark import arguments, blast_usage_report, cuda_budget, cuda_report, digest, versions_of
+from route_benchmark import (arguments, blast_usage_report, cuda_budget, cuda_report, digest,
+                             search_timeout, versions_of)
 
 
 def check(args):
@@ -38,10 +39,10 @@ def check(args):
                     if mode == "direct":
                         with output.open("xb") as handle:
                             process = subprocess.run(direct, stdout=handle, stderr=subprocess.PIPE,
-                                                     timeout=600, check=True)
+                                                     timeout=search_timeout(fmt), check=True)
                     else:
                         process = subprocess.run(router + ["--out", output], stdout=subprocess.PIPE,
-                                                 stderr=subprocess.PIPE, timeout=600, check=True)
+                                                 stderr=subprocess.PIPE, timeout=search_timeout("blast"), check=True)
                     times[mode].append((time.perf_counter() - start) * 1000)
                     if mode == "direct" and fmt == "gp":
                         stats, _ = cuda_report(process.stderr, engine, profile["gp_version"])
