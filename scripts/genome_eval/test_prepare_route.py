@@ -1,6 +1,7 @@
 """Device-free checks for the one-time PC calibration command."""
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -10,7 +11,7 @@ from unittest.mock import call, patch
 
 import prepare_route as prep
 import route_benchmark as bench
-from test_route_profiles import GP_HEADER, MEMORY, VERSIONS
+from test_route_profiles import GP_HEADER, MEMORY, SEED_LIMIT, VERSIONS
 
 
 class Preparation(unittest.TestCase):
@@ -28,6 +29,7 @@ class Preparation(unittest.TestCase):
         self.doctor = dict(cuda_compiled=True, ready=True, version="fixture", gpu=dict(name="test"))
         self.fail_local = False
         self.native_tasks = set()
+        self.limits, self.expected = {}, {}
 
     def check_output(self, cmd, **kwargs):
         if cmd[1] == "doctor":
@@ -42,6 +44,7 @@ class Preparation(unittest.TestCase):
             engine = {"map": "gp15", "blastn": "gp11", "megablast": "gp28"}[task]
             if task in self.native_tasks:
                 engine = task
+            engine = self.expected.get((task, cmd[cmd.index("--query") + 1].stem), engine)
             return json.dumps(dict(executed=False, engine=engine, planning_us=75,
                                    reason="calibrated")).encode()
         return b"fixture version\n"
@@ -85,7 +88,9 @@ class Preparation(unittest.TestCase):
                 status="ok", name="fixture", total_bytes=128, free_bytes=100,
                 db_read_ms=1., h2d_gbps=4.))
             return
-        if kwargs.get("check"):
+        self.assertTrue(kwargs["check"])
+        self.assertEqual(kwargs["timeout"], 7200 if cmd[0] == self.tools["blastn"] else 600)
+        if not (self.args.bundle / "thread-calibration.json").exists():
             self.probes.append(cmd)
             self.assertIn(cmd[0], [self.tools["blastn"], self.tools["minimap2"]])
             flag = "-t" if "-t" in cmd else "-num_threads"
@@ -103,6 +108,11 @@ class Preparation(unittest.TestCase):
         query = next(v for v in cmd if str(v).endswith(".fa"))
         _, length, count = query.stem.split("-")
         self.now += (1 if engine == "gp15" else 2) if gp else 5
+        if gp:
+            purpose = "map" if "--min-coverage" in cmd else "local"
+            limit = self.limits.get((purpose, query.stem, engine, self.searches.count(cmd) - 1))
+            if isinstance(limit, bytes):
+                raise subprocess.CalledProcessError(1, cmd, stderr=limit)
         if cmd[0] == self.tools["minimap2"]:
             row = f"q0\t{length}\t0\t{length}\t+\tchr\t{length}\t0\t{length}\t{length}\t{length}\t60\tAS:i:100\n"
         else:
@@ -113,6 +123,9 @@ class Preparation(unittest.TestCase):
         if gp:
             stats = dict(memory=MEMORY, threads=4, query_count=int(count), seed_count=1, total_hits=1,
                          emitted_hits=1, truncated=False, dp_cpu_fallback=0, gapped_flank=16384)
+            if limit == "truncated":
+                stats.update(total_hits=2, truncated=True,
+                             truncated_queries=[dict(query_number=1, dropped_by_global_cap=1)])
             stderr = json.dumps(dict(**bench.cuda_settings(engine, VERSIONS[0]),
                                      search=stats, load_seconds=.0001, total_seconds=.0005)).encode()
         return SimpleNamespace(returncode=0, stderr=stderr)
@@ -170,6 +183,91 @@ class Preparation(unittest.TestCase):
         self.assertEqual(self.short_map.call_args.args[4]["task"], "map")
         with self.assertRaisesRegex(ValueError, "already exists"):
             self.simulate()
+
+    def test_capacity_on_a_repeat_retires_only_the_failed_candidates(self):
+        self.limits = {
+            ("map", "train-150-64", "gp15", 1): SEED_LIMIT,
+            ("map", "test-150-64", "gp11", 0): "truncated",
+            ("local", "test-1000-16", "gp11", 0): (
+                b"Error: query 1 needs 70000000 seeds on one strand (2240000000 bytes of seed records); "
+                b"--seed-batch is 67108864. Increase --seed-batch only if memory permits or split the input; "
+                b"no partial output\n"),
+            ("local", "train-150-64", "gp28", 2): (
+                b"Error: estimated CUDA allocation requires 100 bytes, only 98 bytes free; "
+                b"use a smaller scan tile or CPU\n"),
+        }
+        self.expected = {("map", "test-150-64"): "gp28", ("blastn", "test-1000-16"): "blastn",
+                         ("megablast", "test-150-64"): "megablast"}
+        with patch.object(bench, "HIT_LIMIT", 1):
+            self.simulate()
+            root = self.args.bundle
+            first, other = json.loads((root / "map-validation.json").read_text())["comparison"]
+            self.assertEqual(first["capacity_rejected"],
+                             {"gp15": {"train-64": "seed_limit"}, "gp11": {"test-64": "truncated"}})
+            self.assertNotIn("gp15", first["train_ms"])
+            self.assertNotIn("gp11", first["test_eligible"])
+            self.assertEqual((first["selected"], first["table"]["engine"], first["lasso"]["engine"]),
+                             ("gp28", "gp28", "gp28"))
+            self.assertEqual(other["selected"], "gp15")
+            for task, failed, engine, reason in [("blastn", 1, "gp11", "seed_batch"),
+                                                 ("megablast", 0, "gp28", "insufficient_vram")]:
+                entries = json.loads((root / f"{task}-validation.json").read_text())["comparison"]
+                self.assertEqual(entries[failed]["selected"], task)
+                self.assertEqual(list(entries[failed]["capacity_rejected"][engine].values()), [reason])
+                self.assertEqual(entries[1-failed]["selected"], engine)
+            log = root / "timings-map" / "runs.jsonl"
+            rows = [json.loads(line) for line in log.read_text().splitlines()]
+            failure = next(r for r in rows if r.get("capacity_limit") == "seed_limit")
+            self.assertEqual(failure["run"], 1)
+            capped = next(r for r in rows if r.get("capacity_limit") == "truncated")
+            errors = [dict(diagnostic="Error: invalid database"), dict(run=2), dict(threads=8),
+                      dict(backend="cpu"), dict(hardware_sha256="invalid"), dict(panel=False)]
+            invalid = [dict(stats=capped["stats"] | diff) for diff in
+                       (dict(threads=8), dict(dp_cpu_fallback=1), dict(truncated_queries=[]),
+                        dict(total_hits=3), dict(truncated=False))]
+            for event, changes in [(failure, errors), (capped, invalid)]:
+                for change in changes:
+                    with self.subTest(change=change):
+                        log.write_text("".join(json.dumps(r | change if r is event else r) + "\n" for r in rows))
+                        with self.assertRaises(ValueError):
+                            prep.calibrate([log], root, "map")
+            log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            (log.parent / "test-150-64-gp11.rejected.tsv").write_bytes(b"changed\n")
+            with self.assertRaisesRegex(ValueError, "panel output changed"):
+                prep.calibrate([log], root, "map")
+
+    def test_all_cuda_candidates_can_hit_limits_without_fabricating_cuda_measurements(self):
+        for purpose, engines in [("map", ["gp11", "gp15", "gp28"]), ("local", ["gp11", "gp28"])]:
+            for split in ("train", "test"):
+                for shape in ("150-64", "1000-16"):
+                    for engine in engines:
+                        self.limits[purpose, f"{split}-{shape}", engine, 0] = SEED_LIMIT
+                    self.expected["map", "test-" + shape] = "blastn"
+        self.native_tasks.update(("blastn", "megablast"))
+        self.simulate()
+        for name in ("profile", "blastn", "megablast"):
+            profile = json.loads((self.args.bundle / f"{name}.json").read_text())
+            self.assertEqual(profile["required_bytes"], {})
+            self.assertIsNone(profile["gapped_flank"])
+            self.assertTrue(all(not r["engine"].startswith("gp") for r in profile["decisions"]))
+
+    def test_unknown_cuda_error_still_stops_setup(self):
+        self.limits["map", "train-150-64", "gp11", 0] = b"Error: invalid kernel\n"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.simulate()
+        self.assertFalse((self.args.bundle / "profile.json").exists())
+
+    def test_limits_require_exact_gpu_failure_without_partial_output(self):
+        for fmt, code, error, data in [
+            ("blast", 1, SEED_LIMIT, b""), ("gp", 2, SEED_LIMIT, b""),
+            ("gp", 1, SEED_LIMIT + b"other error", b""), ("gp", 1, SEED_LIMIT, b"partial"),
+        ]:
+            exc = subprocess.CalledProcessError(code, ["fixture"], stderr=error)
+            with (self.subTest(fmt=fmt, code=code, error=error, data=data),
+                  tempfile.TemporaryFile() as f, patch.object(subprocess, "run", side_effect=exc)):
+                f.write(data)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    bench.run_search(["fixture"], fmt, f)
 
     def test_local_validation_updates_profiles_before_planning_and_counts_searches_separately(self):
         def verify(reference, bundle, binary, blastn, profile, report):

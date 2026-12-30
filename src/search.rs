@@ -51,7 +51,7 @@ pub enum Mode {
     Gapped,
 }
 
-/// Default gapped X-drop in raw score units (40 mismatches at +2/-3). On
+/// Default gapped X-drop in raw score units. On
 /// TAIR10 benchmarks 200 kept every BLAST+ hit that no X-drop kept, while 100
 /// truncated long diverged repeat alignments.
 pub const DEFAULT_GAPPED_X_DROP: i64 = 200;
@@ -1412,6 +1412,9 @@ impl<'w> Device<'w> {
             });
         }
         match &self.context {
+            Some(Some(ctx)) if ctx.ordinal() != self.index => {
+                Err("CUDA initialization and search must use the same device".into())
+            }
             Some(Some(ctx)) => plan.check_device(ctx).map_err(|e| e.to_string()),
             _ => Err(format!("CUDA device {} initialization failed", self.index)),
         }

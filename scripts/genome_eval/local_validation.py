@@ -1,7 +1,6 @@
 """Check preliminary search choices on fresh origins before publishing profiles."""
 from collections import defaultdict
 import statistics
-import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -9,7 +8,7 @@ from types import SimpleNamespace
 from calibrate_route import coverage, eligible, measured_choice
 from origin_metrics import panel_counts, score
 from route_benchmark import (EXTENDED_LENGTHS, QUICK_LENGTHS, arguments, cuda_budget,
-                             cuda_report, digest, generate)
+                             cuda_report, digest, generate, run_search)
 
 # Distinct from the timing splits and the default independent audit.
 SEEDS = (3101, 4337, 5519, 6733, 7877)
@@ -35,6 +34,7 @@ def check_panel(reference, folder, settings, profile, length, seed, gpu):
     task = profile["task"]
     query, truth, inputs = verification_inputs(reference, folder, profile, length, seed)
     paths, metrics, elapsed, hashes = {}, {}, {}, {}
+    limit = None
     engines = [task, gpu]
     if SEEDS.index(seed) % 2:
         engines.reverse()
@@ -44,17 +44,22 @@ def check_panel(reference, folder, settings, profile, length, seed, gpu):
         paths[engine] = dest
         with dest.open("xb") as out:
             before = time.perf_counter_ns()
-            result = subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, timeout=600, check=True)
+            stderr, reason = run_search(cmd, fmt, out)
             elapsed[engine] = (time.perf_counter_ns() - before) / 1e6
         hashes[engine] = digest(dest)
+        if reason:
+            limit = reason
+            continue
         if engine == gpu:
-            stats, _ = cuda_report(result.stderr, engine, profile["gp_version"])
+            stats, _ = cuda_report(stderr, engine, profile["gp_version"])
             if stats.get("gapped_flank") != profile["gapped_flank"]:
                 raise ValueError("unexpected gapped flank in local verification")
         metrics[engine] = score(dest, fmt, truth)
     check_inputs(query, truth, inputs)
     record = dict(**inputs, output_sha256=hashes, metrics=metrics,
                   ms=elapsed, required_bytes=0, passed=False)
+    if limit:
+        return dict(record, reason=limit)
     if stats.get("truncated") or stats.get("truncated_queries"):
         return dict(record, reason="truncated")
     required = cuda_budget(stats, inputs["count"], settings.threads, metrics[gpu]["rows"])
@@ -149,13 +154,16 @@ def verify_short_map(reference, bundle, binary, tools, profile, report):
         path = folder / f"{query.stem}-{engine}.tsv"
         with path.open("xb") as output:
             before = time.perf_counter_ns()
-            child = subprocess.run(cmd, stdout=output, stderr=subprocess.PIPE, timeout=600, check=True)
+            stderr, reason = run_search(cmd, fmt, output)
             elapsed[engine] = (time.perf_counter_ns() - before) / 1e6
         hashes[engine] = digest(path)
+        if reason:
+            rejected[engine] = reason
+            continue
         metrics[engine] = score(path, fmt, truth)
         if fmt != "gp":
             continue
-        stats, _ = cuda_report(child.stderr, engine, profile["gp_version"])
+        stats, _ = cuda_report(stderr, engine, profile["gp_version"])
         if stats.get("gapped_flank") != profile["gapped_flank"]:
             raise ValueError("unexpected gapped flank in map verification")
         if stats.get("truncated") or stats.get("truncated_queries"):
@@ -187,4 +195,4 @@ def verify_short_map(reference, bundle, binary, tools, profile, report):
     report["short_read_check"] = dict(**inputs, output_sha256=hashes, metrics=metrics, ms=elapsed,
                                       required_bytes=budgets, eligible=sorted(passed), rejected=rejected)
     print(f"map {length} bp: noisy panel, eligible {sorted(passed)}", file=sys.stderr)
-    return len(metrics)
+    return len(elapsed)

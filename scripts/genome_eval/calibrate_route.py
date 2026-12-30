@@ -110,8 +110,10 @@ def verify_panel(row, path, fmt, truth):
 
 def read(logs, bundle, task_name, engines):
     from origin_metrics import panel_counts
-    from route_benchmark import QUICK_LENGTHS, batch_sizes, blast_usage_report, cuda_budget, cuda_settings, digest
+    from route_benchmark import (QUICK_LENGTHS, batch_sizes, blast_usage_report, capacity_reason,
+                                 cuda_budget, cuda_settings, digest)
     samples = collections.defaultdict(dict)
+    limits = {}
     quality, sources, files, results, panels, counts = {}, {}, {}, {}, {}, {}
     manifest_file = bundle / "bundle.json"
     info = json.loads(manifest_file.read_text())
@@ -172,6 +174,25 @@ def read(logs, bundle, task_name, engines):
                     raise ValueError("training and validation denominators differ")
             if sources[task] != (row["query_sha256"], row.get("truth_sha256")):
                 raise ValueError(f"query or truth mismatch {task}")
+            if key in limits:
+                raise ValueError("trial after a terminal CUDA rejection")
+            if fmt == "gp" and (row.get("backend") != "cuda" or row.get("hardware_sha256") != hardware_id):
+                raise ValueError("CUDA backend or hardware snapshot differs from GPU timings")
+            if "capacity_limit" in row:
+                reason = row["capacity_limit"]
+                prior = samples.get(key, {})
+                if (fmt != "gp" or not isinstance(reason, str) or len(prior) != row["run"]
+                        or set(prior) != set(range(len(prior)))
+                        or (prior and results[key][2] != row["panel"])):
+                    raise ValueError("invalid CUDA rejection or missing prior trial")
+                rejected = log.parent / f"{stem}-{engine}.rejected.tsv"
+                limits[key] = reason, row["panel"]
+                if reason != "truncated":
+                    if (capacity_reason(row.get("diagnostic", "")) != reason or row["stats"] != {}
+                            or row["settings"] != {} or row["metrics"] is not None or not rejected.is_file()
+                            or rejected.stat().st_size or digest(rejected) != row["sha256"]):
+                        raise ValueError("invalid CUDA capacity diagnostic or unexpected output")
+                    continue
             metrics = row["metrics"]
             if (metrics["n"], metrics["negative"]) != counts[length, count]:
                 raise ValueError("inconsistent positive or negative denominator")
@@ -179,13 +200,15 @@ def read(logs, bundle, task_name, engines):
                 if not metrics["negative"] or panels.setdefault(length, count) != count:
                     raise ValueError("missing controls or inconsistent full panel size")
             if fmt == "gp":
-                if row.get("backend") != "cuda" or row.get("settings") != cuda_settings(engine, row["versions"][0]):
+                if row.get("settings") != cuda_settings(engine, row["versions"][0]):
                     raise ValueError("only matching CUDA trials can calibrate GPUBLAST")
-                if row.get("hardware_sha256") != hardware_id:
-                    raise ValueError("hardware snapshot differs from GPU timings")
-                required = cuda_budget(row["stats"], count, row["threads"], metrics["rows"])
-                budgets[engine] = max(budgets[engine], required)
+                required = cuda_budget(row["stats"], count, row["threads"], metrics["rows"],
+                                       truncated=key in limits)
                 flanks.add(row["stats"]["gapped_flank"])
+                if key in limits:
+                    verify_panel(row, rejected, fmt, truth)
+                    continue
+                budgets[engine] = max(budgets[engine], required)
             elif row.get("backend") is not None or row.get("settings") or row.get("stats"):
                 raise ValueError("unexpected GPU settings on external tool")
             trial = row["sha256"], metrics, row["panel"]
@@ -199,36 +222,53 @@ def read(logs, bundle, task_name, engines):
                 verify_panel(row, path, fmt, truth)
                 quality.setdefault((split, length), {})[engine] = metrics
                 files[split, length, engine] = path
-    if (len(threads) != 1 or len(gp_versions) != 1 or len(flanks) != 1
-            or any(len(v) < 3 or set(v) != set(range(len(v))) for v in samples.values())):
+    if (len(threads) != 1 or len(gp_versions) != 1 or len(flanks) > 1
+            or any(len(v) < 3 or set(v) != set(range(len(v))) for key, v in samples.items()
+                   if key not in limits)):
         raise ValueError("use one GPUBLAST version, flank, thread count and at least three repeats from run 0")
-    shapes = sorted({k[1:3] for k in samples})
-    times = {key: statistics.median(v.values()) for key, v in samples.items()}
+    shapes = sorted({k[1:3] for k in samples.keys() | limits.keys()})
+    times = {key: statistics.median(v.values()) for key, v in samples.items() if key not in limits}
     # Older map logs have no k=15 trials. Once any is present, require the full grid.
-    if purpose == "map" and "gp15" not in budgets:
+    if purpose == "map" and "gp15" not in budgets and not any(k[3] == "gp15" for k in limits):
         engines = tuple(engine for engine in engines if engine != "gp15")
+    rejected_by_shape = collections.defaultdict(dict)
+    for (split, length, count, engine), (reason, panel) in limits.items():
+        if panel != (panels.get(length) == count):
+            raise ValueError("CUDA rejection has inconsistent panel flag")
+        if panel:
+            quality.get((split, length), {}).pop(engine, None)
+        # A failed full panel removes the engine's accuracy evidence for every
+        # count at this length. A smaller timing failure affects only its batch.
+        for shape in shapes:
+            if shape[0] == length and (panel or shape[1] == count):
+                rejected_by_shape[shape].setdefault(engine, {})[f"{split}-{count}"] = reason
     for length, count in shapes:
         if (count > panels.get(length, 0)
-                or any((split, length, count, engine) not in times
-                       or engine not in quality.get((split, length), {})
+                or any(((split, length, count, engine) not in times
+                        and (split, length, count, engine) not in limits)
+                       or (engine not in quality.get((split, length), {})
+                           and (split, length, panels[length], engine) not in limits)
                        for split in ("train", "test") for engine in engines)):
             raise ValueError("missing training, validation or full-panel trial")
-        if "gp15" in budgets and any(
+        if "gp15" in engines and any(
                 len(samples[split, length, count, "gp15"]) < len(samples[split, length, count, gpu])
-                for split in ("train", "test") for gpu in ("gp11", "gp28")):
+                for split in ("train", "test") for gpu in ("gp11", "gp28")
+                if (split, length, count, "gp15") in times and (split, length, count, gpu) in times):
             raise ValueError("incomplete gp15 repetitions for this mapping batch")
         if sources["train", length, count][0] == sources["test", length, count][0]:
             raise ValueError("same queries in training and validation")
     if purpose == "local":
         base, candidate = engines
         for key, group in quality.items():
-            group[candidate].update(coverage(files[(*key, base)], files[(*key, candidate)]))
+            _, length = key
+            if candidate not in rejected_by_shape[length, panels[length]]:
+                group[candidate].update(coverage(files[(*key, base)], files[(*key, candidate)]))
     profile = dict(version=2, task=task_name, threads=threads.pop(), grid=grid, exact_only=grid == "quick",
                    reference_sha256=info["reference_sha256"], versions=info["versions"],
                    indexes=info["files"], gp_backend="cuda", gp_version=gp_versions.pop(),
-                   blast_usage_report=reporting, gapped_flank=flanks.pop(),
+                   blast_usage_report=reporting, gapped_flank=next(iter(flanks), None),
                    hardware=hardware, required_bytes=dict(budgets), decisions=[])
-    return shapes, times, quality, profile, engines
+    return shapes, times, quality, profile, engines, rejected_by_shape
 
 
 def measured_choice(profile, controls, entry, allowed=None):
@@ -266,14 +306,19 @@ def measured_choice(profile, controls, entry, allowed=None):
 def calibrate(logs, bundle, task):
     engines = {"map": TOOLS, "blastn": ("blastn", "gp11"), "megablast": ("megablast", "gp28")}[task]
     controls = engines[:4] if task == "map" else engines[:1]
-    shapes, times, quality, profile, engines = read(logs, bundle, task, engines)
-    predictions = {k: cost_model({s: times[("train", *s, k)] for s in shapes}) for k in engines}
+    shapes, times, quality, profile, engines, rejected = read(logs, bundle, task, engines)
+    predictions = {}
+    for k in engines:
+        observed = {s: times[("train", *s, k)] for s in shapes if k not in rejected[s]}
+        if observed:
+            predictions[k] = cost_model(observed)
     results = []
     for length, count in shapes:
-        training = eligible(quality["train", length], controls)
-        held_out = eligible(quality["test", length], controls)
-        train = {k: times["train", length, count, k] for k in engines}
-        test = {k: times["test", length, count, k] for k in engines}
+        unavailable = rejected[length, count]
+        training = eligible(quality["train", length], controls).difference(unavailable)
+        held_out = eligible(quality["test", length], controls).difference(unavailable)
+        train = {k: times["train", length, count, k] for k in engines if k not in unavailable}
+        test = {k: times["test", length, count, k] for k in engines if k not in unavailable}
 
         def choice(by):
             if not training:
@@ -286,6 +331,8 @@ def calibrate(logs, bundle, task):
         entry = dict(length=length, count=count, table=table, lasso=lasso,
                      train_eligible=sorted(training), test_eligible=sorted(held_out),
                      train_ms=train, test_ms=test)
+        if unavailable:
+            entry["capacity_rejected"] = unavailable
         decision = dict(length=length, count=count, **measured_choice(profile, controls, entry))
         if profile["exact_only"]:
             sizes = [len(line) for split in ("train", "test")

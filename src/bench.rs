@@ -163,6 +163,9 @@ pub(super) fn run(args: Args) -> Result<()> {
         fs::write(dir.path().join(name), source)?;
     }
     command_args(&mut cmd, dir.path(), &env::current_exe()?, &args)?;
+    if env!("CARGO_BIN_NAME") == "seqroute" {
+        cmd.env("_SEQROUTE_BENCH_WORKER", "1");
+    }
     let status = cmd
         .status()
         .context("could not start the bundled benchmark")?;

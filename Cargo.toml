@@ -1,12 +1,13 @@
 [package]
 name = "gpublast"
-version = "0.9.0-alpha.3"
+version = "0.10.0-alpha.1"
+default-run = "seqroute"
 edition = "2021"
 rust-version = "1.88"
-description = "CUDA nucleotide mapping, protein alignment and translated sequence search"
+description = "SeqRoute selects CUDA GPUBLAST, BLAST+ or minimap2 using local benchmarks"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/light-suzuki/gpublast"
+repository = "https://github.com/light-suzuki/seqroute"
 
 [features]
 default = []

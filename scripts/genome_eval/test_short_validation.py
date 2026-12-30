@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import local_validation as check
 from route_benchmark import cuda_settings, digest
-from test_route_profiles import GP_HEADER, MEMORY, VERSIONS
+from test_route_profiles import GP_HEADER, MEMORY, SEED_LIMIT, VERSIONS
 
 
 class ShortReadCheck(unittest.TestCase):
@@ -65,6 +65,8 @@ class ShortReadCheck(unittest.TestCase):
         self.calls.append(engine)
         truth = query.with_suffix(".truth.tsv").read_text().splitlines()[1:]
         damage = self.damaged.get(engine)
+        if damage == "limit":
+            raise subprocess.CalledProcessError(1, cmd, stderr=SEED_LIMIT)
         rows = []
         for i, line in enumerate(truth):
             qid, chrom, start, end, strand, tier, indels = line.split("\t")
@@ -109,6 +111,16 @@ class ShortReadCheck(unittest.TestCase):
         self.assertTrue(record["noisy"])
         self.assertEqual(record["metrics"]["gp15"]["best"], 159)
         self.assertEqual(record["eligible"], ["blastn", "gp11"])
+
+    def test_capacity_retains_an_independently_validated_alternative(self):
+        self.setup_profile("limit")
+        row = self.candidate()
+        self.damaged["gp15"] = "limit"
+        self.assertEqual(self.verify(), 6)
+        self.assertEqual(row["engine"], "gp11")
+        check = self.report["short_read_check"]
+        self.assertEqual(check["rejected"]["gp15"], "seed_limit")
+        self.assertNotIn("gp15", check["metrics"])
 
     def test_holds_or_rejects_without_stale_fallback(self):
         for issue in ("lost", "truncated", "vram", "slower_in_test", "clean"):

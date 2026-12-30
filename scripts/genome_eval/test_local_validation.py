@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import local_validation as local
 import route_benchmark as bench
-from test_route_profiles import GP_HEADER, MEMORY, VERSIONS
+from test_route_profiles import GP_HEADER, MEMORY, SEED_LIMIT, VERSIONS
 
 
 class LocalValidation(unittest.TestCase):
@@ -88,6 +88,8 @@ class LocalValidation(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("-task") + 1], self.task)
             self.assertNotIn("-qcov_hsp_perc", cmd)
         self.now += self.gpu_ms[trial] if cuda else 10
+        if cuda and change == "limit":
+            raise subprocess.CalledProcessError(1, cmd, stderr=SEED_LIMIT)
         hits = []
         for i, offset in enumerate(self.origins[query]):
             lo, hi = offset + 1, offset + length
@@ -187,6 +189,16 @@ class LocalValidation(unittest.TestCase):
             self.assertEqual((entry["selected"], entry["provisional"], entry["rejection"]),
                              ("blastn", "gp11", "quality"))
         self.assertNotIn("provisional", self.report["comparison"][2])
+
+    def test_limit_on_cuda_first_panel_keeps_the_external_control(self):
+        self.configure(quick=True)
+        row = self.choice(150, 64)
+        self.changes[150, 1] = "limit"
+        self.assertEqual(self.verify(), 4)
+        check = self.report["additional_checks"]["150"]
+        self.assertEqual(check["reason"], "seed_limit")
+        self.assertEqual(set(check["cases"][-1]["metrics"]), {"blastn"})
+        self.assertEqual(row, dict(length=150, count=64, engine="blastn", required_bytes=0))
 
     def test_first_bad_panel_or_no_median_speedup_rejects_megablast_cuda(self):
         for change, reason in [("fp", "quality"), ("vram", "insufficient_vram"),

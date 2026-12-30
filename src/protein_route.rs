@@ -536,10 +536,15 @@ pub(super) fn run(a: &Args, root: &Path, start: Instant) -> Result<()> {
         root.join("bench-summary.json").is_file(),
         "missing completed protein benchmark"
     );
-    let p: Profile = serde_json::from_slice(
-        &fs::read(root.join("protein-profile.json"))
-            .context("use a protein calibration bundle for --best-hit")?,
-    )?;
+    let bytes;
+    let profile = if let Some(data) = &a.protein_profile {
+        data
+    } else {
+        bytes = fs::read(root.join("protein-profile.json"))
+            .context("use a protein calibration bundle for --best-hit")?;
+        &bytes
+    };
+    let p: Profile = serde_json::from_slice(profile)?;
     p.check(root, task, a.threads)?;
     let mut plan = json!({"format":"best-hit-tsv","task":task.name(),"threads":p.threads,"executed":false,
         "reference_sha256":p.reference_sha256,"gp_version":p.gp_version,"blast_version":p.blast_version,
@@ -615,6 +620,16 @@ pub(super) fn run(a: &Args, root: &Path, start: Instant) -> Result<()> {
         plan["executed"] = true.into();
         plan["total_ms"] = (start.elapsed().as_secs_f64() * 1000.).into();
     }
+    plan["provider"] = (if plan["engine"] == gpu_name {
+        if plan["native_rechecks"].as_u64().unwrap_or(0) > 0 {
+            "GPUBLAST + BLAST+"
+        } else {
+            "GPUBLAST"
+        }
+    } else {
+        "BLAST+"
+    })
+    .into();
     println!("{plan}");
     Ok(())
 }
