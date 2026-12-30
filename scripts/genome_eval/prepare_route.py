@@ -22,6 +22,10 @@ REPEATS = 3
 TOOLS = {"blastn": "-version", "makeblastdb": "-version", "minimap2": "--version"}
 
 
+def timing_repeats(a):
+    return 1 if getattr(a, "once", False) else REPEATS
+
+
 def tool_path(name):
     filename = name + (".exe" if os.name == "nt" else "")
     for directory in os.get_exec_path():
@@ -52,7 +56,7 @@ def preflight(a):
         versions[name] = result.decode("utf-8", "replace").splitlines()[0]
     doctor = json.loads(subprocess.check_output([a.binary, "doctor", "--json"], timeout=60))
     if doctor.get("ready") is not True or doctor.get("cuda_compiled") is not True:
-        raise ValueError(f"CUDA unavailable. Run gpublast doctor. {doctor.get('error', '')}")
+        raise ValueError(f"CUDA unavailable. Run the doctor subcommand. {doctor.get('error', '')}")
     print(f"Python {sys.version.split()[0]}, GPUBLAST {doctor['version']}, "
           f"{doctor['gpu']['name']}, BLAST_USAGE_REPORT={reporting}", file=sys.stderr)
     print(", ".join(f"{name}: {value}" for name, value in versions.items()), file=sys.stderr)
@@ -74,11 +78,13 @@ def choose_threads(a, tools):
     query = a.bundle / f"train-1000-{size}.fa"
     probe = argparse.Namespace(bundle=a.bundle, purpose="map", **tools)
     times = {n: {"blastn": [], "sr": []} for n in candidates}
+    repeats = timing_repeats(a)
     print(f"Timing blastn and minimap2 sr at {candidates} threads", file=sys.stderr)
-    for trial in range(REPEATS):
+    for trial in range(repeats):
         offset = trial % len(candidates)
         for n in candidates[offset:] + candidates[:offset]:
             probe.threads = n
+            print(f"Thread probe {trial + 1}/{repeats}, {n} threads", file=sys.stderr, flush=True)
             for engine in times[n]:
                 fmt, cmd = arguments(probe, engine, query)
                 with tempfile.TemporaryFile(dir=a.bundle) as output:
@@ -128,24 +134,27 @@ def write_json(path, value):
 
 def prepare(a):
     tools, versions, doctor = preflight(a)
+    repeats = timing_repeats(a)
     python = [sys.executable, "-B", "-E", "-s", "-S", "-X", "utf8"]
     command = [*python, HERE / "route_benchmark.py", "--bundle", a.bundle, "--binary", a.binary]
     for name, path in tools.items():
         command.extend(["--" + name, path])
     if a.grid != "full":
         command.append("--" + a.grid)
-    print(f"Building indexes and {a.grid} query panels in {a.bundle}", file=sys.stderr)
+    print(f"Building indexes and {a.grid} query panels in {a.bundle} "
+          f"({repeats} timed run{'s' if repeats != 1 else ''} per engine and input)", file=sys.stderr)
     workers = a.threads or a.available_threads or os.cpu_count() or 1
     subprocess.run([*command, "--threads", str(workers), "--reference", a.reference],
                    check=True, stdout=sys.stderr)
+    print("Measuring database reads and GPU transfers", file=sys.stderr, flush=True)
     subprocess.run([*python, HERE / "hardware.py", "--bundle", a.bundle,
                     "--output", a.bundle / "hardware.json"], check=True)
     threads = choose_threads(a, tools)
     write_json(a.bundle / "thread-calibration.json", threads)
-    command.extend(["--threads", str(threads["selected"]), "--repeat", str(REPEATS)])
+    command.extend(["--threads", str(threads["selected"]), "--repeat", str(repeats)])
     summary = dict(grid=a.grid, threads=threads["selected"], doctor=doctor, tools=versions,
                    blast_usage_report=blast_usage_report(), single_search_per_process=True,
-                   search_trials=0, verification_trials=0, tasks={})
+                   timing_repeats=repeats, search_trials=0, verification_trials=0, tasks={})
     # Do not expose a profile until every task has passed calibration and a dry run.
     with tempfile.TemporaryDirectory(prefix=".checks-", dir=a.bundle) as folder:
         staged = Path(folder)
@@ -157,7 +166,8 @@ def prepare(a):
             with log.open("rb") as rows:
                 summary["search_trials"] += sum(1 for _ in rows)
             for task in tasks:
-                profile, report = calibrate([log], a.bundle, task)
+                print(f"Checking {task} results and eligibility", file=sys.stderr, flush=True)
+                profile, report = calibrate([log], a.bundle, task, once=repeats == 1)
                 if purpose == "map":
                     summary["verification_trials"] += verify_short_map(
                         a.reference, a.bundle, a.binary, tools, profile, report)
@@ -168,6 +178,7 @@ def prepare(a):
                 target = staged / (name + ".json")
                 write_json(staged / (task + "-validation.json"), report)
                 write_json(target, profile)
+                print(f"Measuring {task} selection overhead", file=sys.stderr, flush=True)
                 summary["tasks"][task] = measure_plans(a, profile, target)
         marker = staged / "bench-summary.json"
         write_json(marker, summary)
@@ -190,6 +201,8 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--threads", type=int, help="omit to compare CPU thread counts")
+    parser.add_argument("--once", action="store_true",
+                        help="time each thread probe and engine/input combination once, keeping all accuracy checks")
     parser.add_argument("--available-threads", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--bundle", type=Path, required=True, help="new directory")
     grid = parser.add_mutually_exclusive_group()

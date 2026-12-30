@@ -15,6 +15,9 @@ use cudarc::{
 use rayon::slice::ParallelSliceMut;
 use std::sync::{Arc, OnceLock};
 
+#[path = "cuda_anchors.rs"]
+pub(crate) mod anchors;
+
 pub fn check_runtime() -> Result<()> {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     // SAFETY: probe the same driver and compiler libraries that cudarc
@@ -368,12 +371,15 @@ impl GpuScanner {
                 // Each thread emits <=1 row into capacity tile >= positions. All
                 // buffers outlive the launch and use the same CUDA stream.
                 unsafe { launch.launch(LaunchConfig::for_num_elems(positions)) }?;
-                let count = self.stream.clone_dtoh(&self.count)?[0] as usize;
+                let downloaded = self.stream.clone_dtoh(&self.count)?;
+                self.stream.synchronize()?;
+                let count = downloaded[0] as usize;
                 if count > positions as usize {
                     bail!("CUDA output count exceeded capacity; result discarded");
                 }
                 if count > 0 {
                     let rows = self.stream.clone_dtoh(&self.out_matches.slice(..count))?;
+                    self.stream.synchronize()?;
                     let bad = rows
                         .iter()
                         .any(|&row| (row >> 32) >= key_count || row as u32 >= positions);
@@ -389,8 +395,7 @@ impl GpuScanner {
     }
 }
 
-/// Widest band (2 * radius + 1) the DP kernel can be compiled for; wider
-/// sides are left to the CPU by the caller.
+/// Widest band (2 * radius + 1) that the DP kernel can be compiled for.
 pub const DP_MAX_WIDTH: usize = MAX_CHUNKS * 32;
 
 /// Trace bytes (one per band cell) per kernel launch.
@@ -937,7 +942,9 @@ pub(crate) fn primer_sites_inner(
                 // (built by Patterns::new). Stores are bounded by capacity,
                 // the length of both output buffers. One stream throughout.
                 unsafe { launch.launch(LaunchConfig::for_num_elems(positions)) }?;
-                let found = stream.clone_dtoh(&count)?[0];
+                let downloaded = stream.clone_dtoh(&count)?;
+                stream.synchronize()?;
+                let found = downloaded[0];
                 if found <= capacity {
                     break found;
                 }
@@ -953,6 +960,7 @@ pub(crate) fn primer_sites_inner(
             if found > 0 {
                 let ends = stream.clone_dtoh(&out_end.slice(..found as usize))?;
                 let info = stream.clone_dtoh(&out_info.slice(..found as usize))?;
+                stream.synchronize()?;
                 for (&end3, &info) in ends.iter().zip(&info) {
                     let pattern = info >> 8;
                     if pattern as usize >= n

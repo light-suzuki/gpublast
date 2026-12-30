@@ -1,7 +1,7 @@
 //! CUDA diagnostics. Probe the context selected by CUDA_VISIBLE_DEVICES.
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args, Debug)]
 pub(super) struct Args {
@@ -11,7 +11,7 @@ pub(super) struct Args {
     /// Measure synchronous host-to-device copies, including staging.
     #[arg(long)]
     bench: bool,
-    /// Estimate fixed CUDA buffers from a GPUBLAST nucleotide database.
+    /// Estimate transfers and VRAM from a benchmark folder or a GPUBLAST nucleotide database.
     #[arg(short, long)]
     db: Option<PathBuf>,
     /// Emit a machine-readable report.
@@ -79,6 +79,29 @@ fn probe(_: &Args) -> Result<Value> {
     anyhow::bail!("CUDA support not compiled. Build with --features cuda.")
 }
 
+fn reference(db: &Path, report: &mut Value) -> Result<()> {
+    if db.join("protein-profile.json").try_exists()? {
+        ensure!(
+            !db.join("bundle.json").try_exists()?
+                && !db.join("manifest.json").try_exists()?
+                && !db.join("gp/manifest.json").try_exists()?,
+            "ambiguous directory with both genome and protein indexes"
+        );
+        return crate::route::protein_memory(db, report);
+    }
+    let m = gpublast::db::load_manifest(&crate::nucleotide_root(db)?)?;
+    report["reference_kind"] = json!("nucleotide");
+    let tile = gpublast::search::Options::default().scan_tile;
+    let floor = gpublast::memory::MemoryPlan::scan_floor(m.total_bases, tile, true);
+    report["reference_bases"] = json!(m.total_bases);
+    report["reference_bytes"] = json!(floor.database_bytes);
+    report["scan_tile"] = json!(tile);
+    report["scan_scratch_bytes"] = json!(floor.scratch_bytes);
+    report["ungapped_floor_bytes"] = json!(floor.database_bytes + floor.scratch_bytes);
+    report["gapped_floor_bytes"] = json!(floor.required());
+    Ok(())
+}
+
 pub(super) fn run(args: Args) -> Result<()> {
     let mut report = json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -87,15 +110,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         "device": args.device,
     });
     if let Some(db) = &args.db {
-        let m = gpublast::db::load_manifest(db)?;
-        let tile = gpublast::search::Options::default().scan_tile;
-        let floor = gpublast::memory::MemoryPlan::scan_floor(m.total_bases, tile, true);
-        report["reference_bases"] = json!(m.total_bases);
-        report["reference_bytes"] = json!(floor.database_bytes);
-        report["scan_tile"] = json!(tile);
-        report["scan_scratch_bytes"] = json!(floor.scratch_bytes);
-        report["ungapped_floor_bytes"] = json!(floor.database_bytes + floor.scratch_bytes);
-        report["gapped_floor_bytes"] = json!(floor.required());
+        reference(db, &mut report)?;
     }
     let gpu = probe(&args);
     report["ready"] = json!(gpu.is_ok());
@@ -114,7 +129,12 @@ pub(super) fn run(args: Args) -> Result<()> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("GPUBLAST {}", env!("CARGO_PKG_VERSION"));
+        let name = if env!("CARGO_BIN_NAME") == "seqroute" {
+            "SeqRoute"
+        } else {
+            "GPUBLAST"
+        };
+        println!("{name} {}", env!("CARGO_PKG_VERSION"));
         println!("CUDA support compiled: {}", cfg!(feature = "cuda"));
         println!("Embedded PTX: {}", cfg!(embedded_ptx));
         if let Some(error) = report["error"].as_str() {
@@ -141,7 +161,19 @@ pub(super) fn run(args: Args) -> Result<()> {
                 println!("Host to device: {rate:.2} GB/s (5 x 64 MiB, pageable memory)");
             }
         }
-        if let Some(n) = report["reference_bytes"].as_u64() {
+        if let Some(task) = report["profile_task"].as_str() {
+            if let Some(n) = report["reference_bytes"].as_u64() {
+                println!("Encoded {task} subjects occupy {n} bytes.");
+            }
+            if let Some(n) = report["max_profile_required_bytes"].as_u64() {
+                println!(
+                    "Largest VRAM budget among selected CUDA batches for {task} is {:.1} MiB.",
+                    n as f64 / 1_048_576.
+                );
+            } else {
+                println!("No {task} batch selected CUDA during calibration.");
+            }
+        } else if let Some(n) = report["reference_bytes"].as_u64() {
             println!("Reference: {n} bytes including the ambiguity mask");
             let mib = |key: &str| report[key].as_u64().unwrap_or_default() as f64 / 1_048_576.;
             println!(
@@ -150,9 +182,9 @@ pub(super) fn run(args: Args) -> Result<()> {
                 mib("gapped_floor_bytes")
             );
             println!("Allow extra VRAM for queries, dictionary, masks and CUDA context.");
-            if let Some(time) = report["estimated_reference_upload_ms"].as_f64() {
-                println!("Estimated reference transfer: {time:.2} ms excluding disk I/O and setup");
-            }
+        }
+        if let Some(time) = report["estimated_reference_upload_ms"].as_f64() {
+            println!("Estimated reference transfer: {time:.2} ms excluding disk I/O and setup");
         }
     }
     ensure!(
@@ -164,6 +196,23 @@ pub(super) fn run(args: Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn distinguishes_database_paths_and_rejects_mixed_indexes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("gp")).unwrap();
+        std::fs::write(root.join("gp/manifest.json"), "{}").unwrap();
+        assert_eq!(crate::nucleotide_root(root).unwrap(), root.join("gp"));
+        assert_eq!(
+            crate::nucleotide_root(&root.join("gp")).unwrap(),
+            root.join("gp")
+        );
+        std::fs::write(root.join("protein-profile.json"), "{}").unwrap();
+        assert!(crate::nucleotide_root(root).is_err());
+        let err = super::reference(root, &mut serde_json::json!({})).unwrap_err();
+        assert!(err.to_string().contains("ambiguous"));
+    }
+
     #[test]
     fn default_nucleotide_floor_rounds_up_packed_bases_and_masks() {
         let plan = gpublast::memory::MemoryPlan::scan_floor(9, 4_194_304, true);

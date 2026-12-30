@@ -66,6 +66,7 @@ jobs:
           cargo test --locked --features cuda --lib --
           evalue::tests seed::dictionary_tests primer::input_orientation_tests
           cuda::seed_directory_ranges_and_limits cuda::dp_trace_offsets_and_bounds
+          cuda::anchors::tests cuda_wave_tests
       - run: python3 -m unittest discover -s scripts/genome_eval -p 'test_*.py'
       - run: sudo apt-get update && sudo apt-get install -y ncbi-blast+ minimap2
       - run: cargo test --locked --features cuda --lib evalue::tests::native_reference -- --ignored

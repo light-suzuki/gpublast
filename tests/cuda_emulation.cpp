@@ -15,6 +15,9 @@ static unsigned int atomicAdd(unsigned int* p, unsigned int n) {
 static unsigned long long atomicAdd(unsigned long long* p, unsigned long long n) {
     const unsigned long long old = *p; *p += n; return old;
 }
+static unsigned int atomicOr(unsigned int* p, unsigned int n) {
+    const unsigned int old = *p; *p |= n; return old;
+}
 #include "../cuda/exact_seed.cu"
 extern "C" void emulate(
     const unsigned char* packed, const unsigned char* ambiguity,

@@ -13,7 +13,7 @@ duplicate destinations. On Windows, use distinct names even ignoring ASCII case.
 A 0.1 exact-seed workflow now needs `--mode seeds` explicitly. To retain its
 plus-only search direction add `--strand plus`. The output schema also changed.
 
-Gapped search (GPU seeding and gapped DP; ungapped pre-pass and bookkeeping on the CPU):
+A default gapped CUDA search uses the GPU for seeding, ungapped X-drop and banded DP. The host sorts and groups candidates and writes the results.
 
 ```bash
 ./target/release/gpublast search \
@@ -45,7 +45,7 @@ Gapped search (GPU seeding and gapped DP; ungapped pre-pass and bookkeeping on t
 | `--gapped-x-drop N\|off` | Stop a DP side when a whole row falls N below the best raw score, default 200; `off` = 0.2 behavior |
 | `--gapped-trigger` | Minimum ungapped raw score of an HSP before gapped extension, default 30 (no effect for word ≥ 15) |
 | `--keep-contained` | Gapped-extend every non-suppressed seed as 0.2 did (no pre-pass, no containment) |
-| `--gapped-dp auto\|cpu\|cpu-waves` | Where gapped DP runs. `auto` (default): on the device with `--backend cuda`, else the sequential CPU loop; `cpu`: always the CPU loop; `cpu-waves`: the wave executor with CPU DP (testing). Output is the same for all three. A side whose band radius, clipped to its length, is above 255 runs on the CPU |
+| `--gapped-dp auto\|cpu\|cpu-waves` | With the CUDA backend, the default `auto` runs ungapped filtering and gapped DP on the device. A required extension beyond CUDA limits stops direct search. The legacy `cpu` and `cpu-waves` overrides run host DP for testing. |
 | `--max-dp-cells` | Conservative allocation guard per extension side, default 2,000,000 |
 | `--min-score` | Raw score filter, default 20; for small seeds use `--min-score 0` |
 | `--min-identity / --min-coverage` | Finite percentages 0..100, default 0 |

@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 LENGTHS = {150: 160, 500: 96, 1000: 96, 3000: 32}
 EXTENDED_LENGTHS = {**LENGTHS, 10000: 8}
 QUICK_LENGTHS = {150: 59, 1000: 12}
+TIMING_SPLITS = {"train": 741, "test": 992}
 TASKS = ["blastn", "megablast", "sr", "map-ont", "gp11", "gp15", "gp28"]
 LOCAL_TASKS = ("blastn", "megablast", "gp11", "gp28")
 HIT_LIMIT = 1_000_000
@@ -34,6 +35,8 @@ def capacity_reason(message):
     if message == ("Error: seed limit (200000000) exceeded; no complete result is available. "
                    "Increase --max-seeds or word size"):
         return "seed_limit"
+    if message == "Error: CUDA extension limit exceeded":
+        return "cuda_extension_limit"
     match = re.fullmatch(
         r"Error: query [1-9][0-9]* needs ([0-9]+) seeds on one strand \([0-9]+ bytes of seed records\); "
         r"--seed-batch is 67108864\. Increase --seed-batch only if memory permits or split the input; "
@@ -90,18 +93,28 @@ def cuda_settings(engine, version):
                 dust=False, mask_subject_lowercase=False)
 
 
+def check_anchor_stats(stats):
+    if "anchor_backend" not in stats and "anchor_h2d_bytes" not in stats:
+        return  # Earlier builds did not report the ungapped stage.
+    size = stats.get("anchor_h2d_bytes")
+    if stats.get("anchor_backend") != "cuda" or type(size) is not int or not 0 <= size < 2**64:
+        raise ValueError("invalid CUDA anchor backend or transfer size")
+
+
 def cuda_report(stderr, engine, version):
     report = json.loads(stderr.splitlines()[-1])
     settings = cuda_settings(engine, version)
     if any(report.get(k) != v for k, v in settings.items()):
         raise ValueError("unexpected GPUBLAST version, backend or search settings")
     stats = report["search"]
+    check_anchor_stats(stats)
     stats["load_seconds"] = report["load_seconds"]
     stats["total_seconds"] = report["total_seconds"]
     return stats, settings
 
 
 def cuda_budget(stats, count, threads, rows, *, truncated=False):
+    check_anchor_stats(stats)
     total = rows
     if truncated:
         total = stats.get("total_hits")
@@ -222,7 +235,7 @@ def prepare(a):
     manifest = dict(reference_sha256=source, versions=versions, files=files, build_seconds=times,
                     grid=a.grid)
     (root / "bundle.json").write_text(json.dumps(manifest, indent=2))
-    for split, seed in [("train", 741), ("test", 992)]:
+    for split, seed in TIMING_SPLITS.items():
         for length in a.lengths:
             size = (QUICK_LENGTHS if a.quick else EXTENDED_LENGTHS)[length]
             prefix = root / f"{split}-{length}"

@@ -436,6 +436,19 @@ pub struct PrimerSet {
 }
 
 impl PrimerSet {
+    /// Number of input rows, before expanding alternative orientations.
+    pub fn input_pair_count(&self) -> usize {
+        if self.hypotheses.is_empty() {
+            self.pairs.len()
+        } else {
+            self.hypotheses
+                .iter()
+                .enumerate()
+                .filter(|(i, h)| *i == h.original)
+                .count()
+        }
+    }
+
     pub fn add_pair(
         &mut self,
         name: &str,
@@ -1844,6 +1857,7 @@ mod input_orientation_tests {
         set.expand_orientations();
         assert_eq!(set.primers.len(), 5);
         assert_eq!(set.pairs.len(), 7);
+        assert_eq!(set.input_pair_count(), 3);
         assert_eq!(set.pairs[1].name, "M~rc_R~3");
         assert_eq!(set.pairs[4].name, "M~rc_R");
         assert_eq!(set.pairs[5].name, "M~rc_R~2");

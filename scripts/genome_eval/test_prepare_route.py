@@ -13,6 +13,8 @@ import prepare_route as prep
 import route_benchmark as bench
 from test_route_profiles import GP_HEADER, MEMORY, SEED_LIMIT, VERSIONS
 
+EXTENSION_LIMIT = b"Error: CUDA extension limit exceeded\n"
+
 
 class Preparation(unittest.TestCase):
     def setUp(self):
@@ -80,7 +82,8 @@ class Preparation(unittest.TestCase):
             bench.run(SimpleNamespace(
                 bundle=self.args.bundle, purpose=purpose, binary=self.args.binary,
                 out=cmd[cmd.index("--out") + 1], threads=int(cmd[cmd.index("--threads") + 1]),
-                repeat=3, lengths=[150, 1000], quick=True, extended=False, grid="quick",
+                repeat=int(cmd[cmd.index("--repeat") + 1]), lengths=[150, 1000],
+                quick=True, extended=False, grid="quick",
                 splits=["train", "test"], tools=bench.TASKS, panel_only=False, **self.tools))
             return
         if prep.HERE / "hardware.py" in cmd:
@@ -163,6 +166,7 @@ class Preparation(unittest.TestCase):
                     prep.calibrate([partial], self.args.bundle, "map")
         summary = json.loads((self.args.bundle / "bench-summary.json").read_text())
         self.assertEqual(summary["threads"], 4)
+        self.assertEqual(summary["timing_repeats"], 3)
         self.assertEqual(summary["search_trials"], 132)
         self.assertEqual(summary["tasks"]["map"]["selections"], {"gp15": 2})
         self.assertEqual(summary["verification_trials"], 0)
@@ -184,10 +188,41 @@ class Preparation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             self.simulate()
 
+    def test_once_can_be_used_with_each_grid(self):
+        base = ["prepare_route.py", "--reference", str(self.args.reference),
+                "--bundle", str(self.args.bundle), "--binary", str(self.args.reference)]
+        for grid in ("quick", "full", "extended"):
+            for flags, expected in [([], 3), (["--once"], 1)]:
+                with (self.subTest(grid=grid, flags=flags),
+                      patch.object(prep.sys, "argv", [*base, "--" + grid, *flags]),
+                      patch.object(prep, "prepare") as prepare):
+                    prep.main()
+                    args = prepare.call_args.args[0]
+                    self.assertEqual((args.grid, prep.timing_repeats(args)), (grid, expected))
+
+    def test_once_reduces_timing_only_and_keeps_both_splits_and_accuracy_checks(self):
+        self.args.once = True
+        self.limits["map", "test-150-64", "gp15", 0] = EXTENSION_LIMIT
+        self.expected["map", "test-150-64"] = "gp11"
+        self.simulate(verify_effect=[10, 4])
+        self.assertEqual((len(self.searches), len(self.probes), len(self.plans)), (44, 6, 18))
+        summary = json.loads((self.args.bundle / "bench-summary.json").read_text())
+        self.assertEqual((summary["timing_repeats"], summary["threads"]), (1, 4))
+        self.assertEqual((summary["search_trials"], summary["verification_trials"]), (44, 14))
+        self.short_map.assert_called_once()
+        self.assertEqual([c.args[4]["task"] for c in self.verify.call_args_list], ["blastn", "megablast"])
+        for purpose in ("map", "local"):
+            log = self.args.bundle / ("timings-" + purpose) / "runs.jsonl"
+            rows = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual({r["split"] for r in rows}, {"train", "test"})
+            self.assertEqual({r["run"] for r in rows}, {0})
+        self.assertEqual(summary["tasks"]["map"]["selections"], {"gp11": 1, "gp15": 1})
+
     def test_capacity_on_a_repeat_retires_only_the_failed_candidates(self):
         self.limits = {
             ("map", "train-150-64", "gp15", 1): SEED_LIMIT,
             ("map", "test-150-64", "gp11", 0): "truncated",
+            ("map", "test-1000-16", "gp28", 1): EXTENSION_LIMIT,
             ("local", "test-1000-16", "gp11", 0): (
                 b"Error: query 1 needs 70000000 seeds on one strand (2240000000 bytes of seed records); "
                 b"--seed-batch is 67108864. Increase --seed-batch only if memory permits or split the input; "
@@ -209,6 +244,8 @@ class Preparation(unittest.TestCase):
             self.assertEqual((first["selected"], first["table"]["engine"], first["lasso"]["engine"]),
                              ("gp28", "gp28", "gp28"))
             self.assertEqual(other["selected"], "gp15")
+            self.assertEqual(other["capacity_rejected"], {"gp28": {"test-16": "cuda_extension_limit"}})
+            self.assertNotIn("gp28", other["test_ms"])
             for task, failed, engine, reason in [("blastn", 1, "gp11", "seed_batch"),
                                                  ("megablast", 0, "gp28", "insufficient_vram")]:
                 entries = json.loads((root / f"{task}-validation.json").read_text())["comparison"]
@@ -241,7 +278,8 @@ class Preparation(unittest.TestCase):
             for split in ("train", "test"):
                 for shape in ("150-64", "1000-16"):
                     for engine in engines:
-                        self.limits[purpose, f"{split}-{shape}", engine, 0] = SEED_LIMIT
+                        self.limits[purpose, f"{split}-{shape}", engine, 0] = (
+                            SEED_LIMIT if shape == "150-64" else EXTENSION_LIMIT)
                     self.expected["map", "test-" + shape] = "blastn"
         self.native_tasks.update(("blastn", "megablast"))
         self.simulate()
@@ -249,7 +287,8 @@ class Preparation(unittest.TestCase):
             profile = json.loads((self.args.bundle / f"{name}.json").read_text())
             self.assertEqual(profile["required_bytes"], {})
             self.assertIsNone(profile["gapped_flank"])
-            self.assertTrue(all(not r["engine"].startswith("gp") for r in profile["decisions"]))
+            expected = "blastn" if name == "profile" else name
+            self.assertEqual([r["engine"] for r in profile["decisions"]], [expected, expected])
 
     def test_unknown_cuda_error_still_stops_setup(self):
         self.limits["map", "train-150-64", "gp11", 0] = b"Error: invalid kernel\n"
@@ -261,6 +300,7 @@ class Preparation(unittest.TestCase):
         for fmt, code, error, data in [
             ("blast", 1, SEED_LIMIT, b""), ("gp", 2, SEED_LIMIT, b""),
             ("gp", 1, SEED_LIMIT + b"other error", b""), ("gp", 1, SEED_LIMIT, b"partial"),
+            ("gp", 1, EXTENSION_LIMIT + b"other error", b""), ("gp", 1, EXTENSION_LIMIT, b"partial"),
         ]:
             exc = subprocess.CalledProcessError(code, ["fixture"], stderr=error)
             with (self.subTest(fmt=fmt, code=code, error=error, data=data),
@@ -314,7 +354,7 @@ class Preparation(unittest.TestCase):
 
     def test_failed_preflight_leaves_no_output_directory(self):
         self.doctor["ready"] = False
-        with self.assertRaisesRegex(ValueError, "gpublast doctor"):
+        with self.assertRaisesRegex(ValueError, "doctor subcommand"):
             self.simulate()
         del self.tools["blastn"]
         with self.assertRaisesRegex(ValueError, "blastn"):

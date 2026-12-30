@@ -20,16 +20,19 @@ pub(super) struct Args {
     /// New bundle directory. Existing directories are never reused.
     #[arg(short, long)]
     out: PathBuf,
-    /// Worker count. Omit to time BLAST+ and minimap2 at up to three settings.
+    /// Worker count. Omit to compare settings for BLAST+ and, for genomes, minimap2.
     #[arg(short, long, value_parser = clap::value_parser!(u32).range(1..))]
     threads: Option<u32>,
-    /// Test 150 bp x 64 and 1 kb x 16 only (default).
+    /// Time each engine and thread setting once per batch. Faster setup, less stable timings.
+    #[arg(long)]
+    once: bool,
+    /// Test 150 bp x 64 and 1 kb x 16 for genomes, or the largest protein panel (default).
     #[arg(long, conflicts_with_all = ["full", "extended"])]
     quick: bool,
-    /// Test the standard 12 length/count pairs.
+    /// Test 12 genome batches or add a smaller protein panel when possible.
     #[arg(long, conflicts_with = "extended")]
     full: bool,
-    /// Add intermediate batch sizes and 10 kb panels to the full grid.
+    /// Add 10 kb and intermediate genome batches, or halve protein panels down to 8 queries.
     #[arg(long)]
     extended: bool,
     /// Path to Python 3.10+ if automatic discovery fails. Genome calibration needs 64-bit Python.
@@ -137,13 +140,17 @@ fn command_args(cmd: &mut Command, dir: &Path, binary: &Path, args: &Args) -> Re
     } else if let Ok(n) = std::thread::available_parallelism() {
         cmd.arg("--available-threads").arg(n.to_string());
     }
+    if args.once {
+        cmd.arg("--once");
+    }
     Ok(())
 }
 
 pub(super) fn run(args: Args) -> Result<()> {
     ensure!(
         cfg!(feature = "cuda"),
-        "bench requires a CUDA build. Run gpublast doctor for details."
+        "bench requires a CUDA build. Run {} doctor for details.",
+        env!("CARGO_BIN_NAME")
     );
     ensure!(
         args.reference.is_file(),
@@ -205,6 +212,21 @@ mod tests {
         assert_eq!(argv[6], std::path::absolute("new plants").unwrap());
         assert_eq!(argv[7], "--quick");
         assert!(!argv.iter().any(|v| *v == "--threads"));
+        assert!(!argv.iter().any(|v| *v == "--once"));
+    }
+
+    #[test]
+    fn single_timings_work_with_each_grid_and_task() {
+        for grid in ["--quick", "--full", "--extended"] {
+            for extra in [vec![], vec!["--task", "blastp", "-q", "queries.fa"]] {
+                let args = ["bench", "-r", "reference.fa", "-o", "db", grid, "--once"];
+                let cli = TestCli::parse_from(args.into_iter().chain(extra));
+                let mut cmd = Command::new("python");
+                command_args(&mut cmd, Path::new("scripts"), Path::new("gp"), &cli.args).unwrap();
+                assert!(cmd.get_args().any(|v| v == grid));
+                assert_eq!(cmd.get_args().filter(|&v| v == "--once").count(), 1);
+            }
+        }
     }
 
     #[test]

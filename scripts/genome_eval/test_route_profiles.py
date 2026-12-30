@@ -230,6 +230,10 @@ class Profiles(unittest.TestCase):
             (self.root / f"train-150-{bad_count}-gp11.rejected.tsv").write_bytes(b"")
             with log.open("w") as out:
                 for row in rows:
+                    if row["stats"]:
+                        size = int(row["engine"][2:]) * 1000 + row["count"] * 100
+                        size += (10 if row["split"] == "train" else 0) + row["run"]
+                        row["stats"].update(anchor_backend="cuda", anchor_h2d_bytes=size)
                     if (row["split"], row["engine"], row["count"]) == ("train", "gp11", bad_count):
                         if row["run"]:
                             continue
@@ -239,6 +243,9 @@ class Profiles(unittest.TestCase):
                     print(json.dumps(row), file=out)
             profile, _ = calibrate([log], self.root, "map")
             self.assertEqual([d["engine"] for d in profile["decisions"]], expected)
+            self.assertEqual([d["anchor_h2d_bytes"] for d in profile["decisions"]],
+                             [int(k[2:]) * 1000 + n * 100 + 12 for n, k in enumerate(expected, 2)])
+            self.assertEqual(profile["required_bytes"]["gp28"], 100)
 
     def test_map_keeps_model_predictions_separate_from_validated_choice(self):
         self.misses.add(("test", "gp11"))
@@ -281,6 +288,35 @@ class Profiles(unittest.TestCase):
         self.misses.add(("test", "gp15"))
         self.assertIsNone(self.pick("map"))
 
+    def test_single_timings_are_opt_in_and_require_one_run_zero_per_engine(self):
+        self.validation_times["gp11"] = 12
+        self.pick("map")
+        log = self.root / "runs.jsonl"
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        single = [r for r in rows if r["run"] == 0]
+
+        def write(records):
+            log.write_text("".join(json.dumps(r) + "\n" for r in records))
+
+        write(single)
+        with self.assertRaisesRegex(ValueError, "three repeats"):
+            calibrate([log], self.root, "map")
+        profile, report = calibrate([log], self.root, "map", once=True)
+        self.assertEqual(profile["decisions"], self.profile["decisions"])
+        self.assertEqual(report["quality"], self.report["quality"])
+        self.assertNotEqual(profile["decisions"][0]["engine"], "gp11")
+        for name, invalid in [
+            ("two", [r for r in rows if r["run"] < 2]),
+            ("mixed", [*single, rows[1]]),
+            ("duplicate", [*single, single[0]]),
+            ("missing", single[:-1]),
+            ("shifted", [r | {"run": 1} for r in single]),
+        ]:
+            write(invalid)
+            for once in (False, True):
+                with self.subTest(name=name, once=once), self.assertRaises(ValueError):
+                    calibrate([log], self.root, "map", once=once)
+
     def test_mixed_trials_stop_before_selection(self):
         for field in [
             dict(reference="other"), dict(bundle_sha256="other"), dict(backend="cpu"),
@@ -300,12 +336,22 @@ class Profiles(unittest.TestCase):
         for stats in [
             dict(truncated=True), dict(truncated=None), dict(truncated_queries=[{}]),
             dict(dp_cpu_fallback=1), dict(dp_cpu_fallback=None), dict(auto={"scan": "cpu"}),
+            dict(anchor_backend="cpu", anchor_h2d_bytes=0), dict(anchor_h2d_bytes=1),
+            dict(anchor_backend="cuda"), dict(anchor_backend="cuda", anchor_h2d_bytes=-1),
+            dict(anchor_backend="cuda", anchor_h2d_bytes=True), dict(anchor_backend="cuda", anchor_h2d_bytes=1.5),
+            dict(anchor_backend="cuda", anchor_h2d_bytes=2**64),
             dict(threads=1), dict(query_count=4), dict(total_hits=3), dict(emitted_hits=1),
             dict(gapped_flank=2048), dict(memory={**MEMORY, "query_bytes": -1}),
             dict(seed_count=200_000_001),
         ]:
             with self.subTest(stats=stats), self.assertRaises(ValueError):
                 self.pick("map", stats=stats)
+
+    def test_legacy_and_zero_anchor_traffic(self):
+        self.assertEqual(self.pick("blastn"), "gp11")
+        self.assertNotIn("anchor_h2d_bytes", self.profile["decisions"][0])
+        self.assertEqual(self.pick("blastn", stats=dict(anchor_backend="cuda", anchor_h2d_bytes=0)), "gp11")
+        self.assertEqual(self.profile["decisions"][0]["anchor_h2d_bytes"], 0)
 
     def test_index_builder_and_calibration_versions_and_environment(self):
         with patch.dict(os.environ, BLAST_USAGE_REPORT="false"):

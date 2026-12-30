@@ -69,6 +69,28 @@ fn task_of(t: Task) -> Result<protein::Task> {
     })
 }
 
+pub(crate) fn protein_memory(root: &Path, report: &mut Value) -> Result<()> {
+    use clap::ValueEnum;
+    let p: Profile = serde_json::from_slice(&fs::read(root.join("protein-profile.json"))?)
+        .context("invalid protein profile")?;
+    let task = Task::from_str(&p.task, false)
+        .map_err(|_| anyhow::anyhow!("unknown protein calibration task"))?;
+    p.check(root, task_of(task)?, None)?;
+    report["reference_kind"] = json!("protein-search");
+    report["profile_task"] = json!(p.task);
+    if let Some(bytes) = p.hardware["subject_bytes"].as_u64().filter(|n| *n > 0) {
+        report["reference_bytes"] = json!(bytes);
+    }
+    let required = p
+        .decisions
+        .iter()
+        .filter(|d| d.engine == "cuda")
+        .map(|d| d.required_bytes)
+        .max();
+    report["max_profile_required_bytes"] = json!(required);
+    Ok(())
+}
+
 impl Profile {
     fn check(&self, root: &Path, task: protein::Task, workers: Option<u32>) -> Result<()> {
         ensure!(
@@ -630,7 +652,7 @@ pub(super) fn run(a: &Args, root: &Path, start: Instant) -> Result<()> {
         "BLAST+"
     })
     .into();
-    println!("{plan}");
+    super::report::print(a.explain, &plan);
     Ok(())
 }
 

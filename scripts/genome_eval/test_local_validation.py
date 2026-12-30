@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import audit_route
 import local_validation as local
 import route_benchmark as bench
 from test_route_profiles import GP_HEADER, MEMORY, SEED_LIMIT, VERSIONS
@@ -130,6 +131,14 @@ class LocalValidation(unittest.TestCase):
         self.assertEqual(self.report["additional_checks"], {})
         self.assertFalse((self.bundle / "checks-local").exists())
 
+    def test_independent_audit_rejects_all_timing_and_verification_seeds(self):
+        seeds = (*bench.TIMING_SPLITS.values(), *local.SEEDS, local.SHORT_SEED)
+        self.assertNotIn(1701, seeds)
+        self.assertEqual(len(set(seeds)), len(seeds))
+        for seed in seeds:
+            with self.subTest(seed=seed), self.assertRaisesRegex(ValueError, "different seed"):
+                audit_route.audit(SimpleNamespace(seed=seed))
+
     def test_five_fresh_full_panels_per_selected_length_even_for_small_batches(self):
         self.configure()
         small = self.choice(150, 1, gap=3)
@@ -193,6 +202,7 @@ class LocalValidation(unittest.TestCase):
     def test_limit_on_cuda_first_panel_keeps_the_external_control(self):
         self.configure(quick=True)
         row = self.choice(150, 64)
+        row["anchor_h2d_bytes"] = 200
         self.changes[150, 1] = "limit"
         self.assertEqual(self.verify(), 4)
         check = self.report["additional_checks"]["150"]

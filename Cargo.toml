@@ -1,6 +1,6 @@
 [package]
 name = "gpublast"
-version = "0.10.0-alpha.1"
+version = "0.10.0-alpha.2"
 default-run = "seqroute"
 edition = "2021"
 rust-version = "1.88"

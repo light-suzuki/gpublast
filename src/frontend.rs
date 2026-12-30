@@ -4,12 +4,15 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use std::{ffi::OsString, fs, path::PathBuf};
 
+#[path = "primer_frontend.rs"]
+mod primer_frontend;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "seqroute",
     version,
     about = "Pick a measured engine for this reference and query",
-    after_help = "Quick start:\n  seqroute bench -r genome.fa -o ref\n  seqroute -d ref -q reads.fq.gz -o hits.tsv\n  seqroute blastn -d ref -q genes.fa --native -o ncbi.tsv\n\nOmit -o to see the plan. Run 'seqroute search --help' for search options."
+    after_help = "Quick start\n  seqroute bench -r genome.fa -o ref\n  seqroute -d ref -q reads.fq.gz --explain\n  seqroute -d ref -q reads.fq.gz -o hits.tsv\n  seqroute blastn -d ref -q genes.fa --native -o ncbi.tsv\n\nOmit -o to see the plan. For search options run 'seqroute search --help'."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -18,7 +21,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Action {
-    /// Build indexes and time the available engines once on this machine.
+    /// Build indexes and benchmark the available engines on this machine.
     #[command(visible_alias = "setup")]
     Bench(crate::bench::Args),
     /// Check CUDA availability, memory and transfer speed.
@@ -39,6 +42,8 @@ enum Action {
     Megablast(Request),
     /// Search short nucleotide queries with BLAST+.
     BlastnShort(Request),
+    /// Screen primer pairs with CUDA only, without automatic engine selection.
+    Primers(primer_frontend::Request),
     /// Search a protein reference with proteins.
     Blastp(Request),
     /// Search a protein reference with translated DNA.
@@ -65,6 +70,9 @@ struct Request {
     /// Save results to a new file. Omit this option to print only the plan.
     #[arg(short, long)]
     out: Option<PathBuf>,
+    /// Explain the selected engine and timing in plain text. The default is JSON.
+    #[arg(long)]
+    explain: bool,
     /// Use BLAST+ directly for native E-values and all reported alignments.
     #[arg(long, conflicts_with_all = ["raw", "preset"])]
     native: bool,
@@ -168,7 +176,7 @@ impl Request {
         } else if protein(task) && blast_db.is_none() && (!native || has_protein_db(task)) {
             bail!("use a matching protein calibration directory (seqroute bench --task {} -q EXAMPLE -r REFERENCE -o DIR) or --blast-db PREFIX", super::program(task));
         }
-        if native {
+        if native || task == Task::BlastnShort {
             if let Some(root) = &bundle {
                 ensure!(root.join("nuc.nin").is_file() || root.join("nuc.nal").is_file(),
                         "missing nucleotide BLAST+ database. Use --blast-db PREFIX for an external database");
@@ -187,6 +195,7 @@ impl Request {
             profile: None,
             threads: self.threads,
             out: self.out,
+            explain: self.explain,
             blastn: self.blastn,
             minimap2: self.minimap2,
         })
@@ -212,6 +221,7 @@ pub(crate) fn run() -> Result<()> {
     let (task, request) = match cli.command {
         Action::Bench(a) => return crate::bench::run(a),
         Action::Doctor(a) => return crate::doctor::run(a),
+        Action::Primers(a) => return a.run(start),
         Action::Search { task, request } => (task, request),
         Action::Map(a) => (Some(Task::Map), a),
         Action::Blastn(a) => (Some(Task::Blastn), a),
@@ -254,7 +264,12 @@ mod tests {
         assert!(!request(d, &["--raw"]).unwrap().unified);
         assert!(request(d, &["--task", "blastn", "-x", "sr"]).is_err());
         assert!(request(d, &["--native"]).is_err());
+        assert!(request(d, &["--task", "blastn-short"]).is_err());
         fs::write(d.join("nuc.nin"), b"test").unwrap();
+        assert_eq!(
+            request(d, &["--task", "blastn-short"]).unwrap().task,
+            Task::BlastnShort
+        );
         let n = request(d, &["--native"]).unwrap();
         assert!(n.native && !n.unified && n.task == Task::Blastn);
         assert!(request(d, &["--task", "map", "--native"]).is_err());

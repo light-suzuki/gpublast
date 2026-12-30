@@ -1,5 +1,5 @@
 use crate::{
-    align::{self, Alignment, Extension, GappedOptions, Scoring, Side, SideResults},
+    align::{self, Alignment, GappedOptions, Scoring, Side, SideResults},
     db::Database,
     fasta::FastaRecord,
     seed::{self, QueryIndex, Seed, Strand},
@@ -240,6 +240,11 @@ pub struct Stats {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub masked_word_occurrences: Option<usize>,
     pub seed_count: usize,
+    /// Backend used for the two-sided ungapped prefilter, if enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor_backend: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor_h2d_bytes: Option<u64>,
     pub largest_seed_batch: usize,
     pub estimated_seed_buffer_bytes: usize,
     pub candidate_record_bytes: usize,
@@ -260,16 +265,16 @@ pub struct Stats {
     pub device_init_seconds: Option<f64>,
     pub extension_seconds: f64,
     /// Gapped DP in waves (CUDA, or `--gapped-dp cpu-waves`): DP runs
-    /// including speculative ones later found covered and discarded, the
-    /// number of waves, extensions whose DP ran on the CPU instead (band
-    /// wider than the kernel or values beyond i32), and the seconds spent
-    /// compiling the DP kernel (part of `extension_seconds`).
+    /// including speculative ones later found covered and discarded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dp_runs: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dp_waves: Option<usize>,
+    /// Kept for existing reports. A required extension outside the CUDA
+    /// kernel's limits now fails the search instead of running CPU DP.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dp_cpu_fallback: Option<usize>,
+    /// Seconds compiling the DP kernel (part of `extension_seconds`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dp_init_seconds: Option<f64>,
     /// Seconds in the wave DP calls (device DP, download and unpacking;
@@ -667,14 +672,25 @@ impl SideDp for CpuSideDp<'_> {
     }
 }
 
+/// A required, nonempty extension cannot be computed by the CUDA kernel.
+#[derive(Debug)]
+pub struct CudaExtensionLimit;
+
+impl std::fmt::Display for CudaExtensionLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CUDA extension limit exceeded")
+    }
+}
+
+impl std::error::Error for CudaExtensionLimit {}
+
 /// Runs gapped DP in waves of independent extensions (see `extend_in_waves`).
 pub(crate) struct Waves<'a> {
     dp: Box<dyn SideDp + Send + 'a>,
-    /// Sides `dp` accepts; the others run on the CPU.
+    /// Sides `dp` accepts. Check rejected seeds again for coverage at acceptance.
     eligible: Box<dyn Fn(&Side) -> bool + Send + Sync + 'a>,
     runs: usize,
     waves: usize,
-    cpu_fallback: usize,
     /// Seconds computing DP batches (on the device thread for CUDA).
     seconds: f64,
     /// Seconds the search thread waited for DP results.
@@ -691,7 +707,6 @@ impl<'a> Waves<'a> {
             eligible,
             runs: 0,
             waves: 0,
-            cpu_fallback: 0,
             seconds: 0.0,
             wait_seconds: 0.0,
         }
@@ -702,7 +717,6 @@ impl<'a> Waves<'a> {
 struct WaveStats {
     runs: usize,
     waves: usize,
-    cpu_fallback: usize,
     seconds: f64,
     wait_seconds: f64,
 }
@@ -744,7 +758,7 @@ struct WaveGroup<S> {
     depth: usize,
     state: S,
     /// This wave's selected seeds, their sides, and whether `waves.dp`
-    /// computes them (else the CPU does, at acceptance).
+    /// can compute all nonempty sides of each seed.
     spec: Vec<usize>,
     plans: Vec<Result<[Side; 2]>>,
     on_device: Vec<bool>,
@@ -905,15 +919,13 @@ fn stage_wave<S: Send>(
     for g in &mut wave {
         g.first_result = tasks.len();
         for ((plan, &device), &i) in g.plans.iter().zip(&g.on_device).zip(&g.spec) {
-            match plan {
-                Ok(sides) if device => tasks.extend(
+            if let (Ok(sides), true) = (plan, device) {
+                tasks.extend(
                     sides
                         .iter()
                         .filter(|s| !s.is_empty())
                         .map(|s| (seeds[i].oriented, *s)),
-                ),
-                Ok(_) => waves.cpu_fallback += 1,
-                Err(_) => {}
+                );
             }
         }
         waves.runs += g.spec.len();
@@ -954,38 +966,23 @@ fn finish_wave<S: Send, P: Send>(
                 discarded += 1;
                 continue;
             }
-            let sides = plan?;
-            let q = &ctx.index.oriented[seed.oriented].bases;
-            let local = |h: usize| {
-                align::extend_side(ctx.db, q, sides[h], ctx.options.scoring, ctx.options.gapped)
-            };
-            let left_owned = if index[0].is_none() {
-                Some(local(0)?)
-            } else {
-                None
-            };
-            let right_owned = if index[1].is_none() {
-                Some(local(1)?)
-            } else {
-                None
-            };
-            fn view<'a>(
-                device: &'a SideResults,
-                r: Option<usize>,
-                owned: &'a Option<Extension>,
-            ) -> align::SideView<'a> {
-                match r {
-                    Some(r) => device.view(r),
-                    None => owned.as_ref().expect("computed above").view(),
-                }
+            // An earlier alignment may have covered a speculative seed.
+            // Only a seed still needed here can invalidate this search.
+            plan?;
+            if !device_side {
+                return Err(CudaExtensionLimit.into());
             }
-            let alignment = align::join_views(
-                seed,
-                k,
-                ctx.options.scoring,
-                view(device, index[0], &left_owned),
-                view(device, index[1], &right_owned),
-            );
+            let [left, right] = index.map(|slot| match slot {
+                Some(i) => device.view(i),
+                None => align::SideView {
+                    q: 0,
+                    s: 0,
+                    score: 0,
+                    ops: align::OpsRef::Bytes(&[]),
+                    outward: true,
+                },
+            });
+            let alignment = align::join_views(seed, k, ctx.options.scoring, left, right);
             let prepared = prepare(&alignment, &seed);
             g.extensions += 1;
             accept(&mut g.state, prepared);
@@ -1380,6 +1377,18 @@ pub fn warm_up(options: &Options, db_bases: Option<u64>) -> Warm {
     Warm::default()
 }
 
+/// No CUDA context was available after initialization.
+#[derive(Debug)]
+pub struct CudaInitializationFailed(pub usize);
+
+impl std::fmt::Display for CudaInitializationFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CUDA device {} initialization failed", self.0)
+    }
+}
+
+impl std::error::Error for CudaInitializationFailed {}
+
 /// Whether the device can be used, found out once (waiting for `Warm`, or
 /// creating a context). Holds the context until the search ends, which keeps
 /// the device's primary context alive.
@@ -1403,20 +1412,22 @@ impl<'w> Device<'w> {
         }
     }
 
-    fn ready(&mut self, plan: &mut crate::memory::MemoryPlan) -> std::result::Result<(), String> {
-        plan.admit().map_err(|e| e.to_string())?;
+    fn ready(&mut self, plan: &mut crate::memory::MemoryPlan) -> Result<()> {
+        plan.admit()?;
         if self.context.is_none() {
             self.context = Some(match self.warm.handle.take() {
-                Some(handle) => handle.join().ok().flatten(),
+                Some(handle) => handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("CUDA initialization worker panicked"))?,
                 None => crate::cuda::warm_up(self.index, None),
             });
         }
         match &self.context {
             Some(Some(ctx)) if ctx.ordinal() != self.index => {
-                Err("CUDA initialization and search must use the same device".into())
+                bail!("CUDA initialization and search must use the same device")
             }
-            Some(Some(ctx)) => plan.check_device(ctx).map_err(|e| e.to_string()),
-            _ => Err(format!("CUDA device {} initialization failed", self.index)),
+            Some(Some(ctx)) => plan.check_device(ctx),
+            _ => Err(CudaInitializationFailed(self.index).into()),
         }
     }
 }
@@ -1427,9 +1438,9 @@ impl<'w> Device<'w> {
         Self(std::marker::PhantomData)
     }
 
-    fn ready(&mut self, plan: &mut crate::memory::MemoryPlan) -> std::result::Result<(), String> {
-        plan.admit().map_err(|e| e.to_string())?;
-        Err("CUDA support not compiled".into())
+    fn ready(&mut self, plan: &mut crate::memory::MemoryPlan) -> Result<()> {
+        plan.admit()?;
+        bail!("CUDA support not compiled")
     }
 }
 
@@ -1595,6 +1606,19 @@ fn run_inner(
     if options.mask_subject_lowercase {
         memory.database_bytes += db.ambiguity.len() as u64;
     }
+    let prefilter = matches!(options.mode, Mode::Gapped) && !options.keep_contained;
+    let cuda_anchors =
+        prefilter && options.backend == Backend::Cuda && options.gapped_dp == GappedDp::Auto;
+    #[cfg(feature = "cuda")]
+    if cuda_anchors {
+        memory.query_bytes = memory
+            .query_bytes
+            .saturating_add(crate::cuda::anchors::workspace(
+                &index,
+                db.manifest.sequences.len(),
+                options,
+            ));
+    }
     #[cfg(feature = "cuda")]
     if memory.traceback_bytes > 0
         && options.gapped.max_cells > crate::cuda::DP_TRACE_TARGET
@@ -1633,7 +1657,7 @@ fn run_inner(
         Ok(()) => true,
         Err(e) => {
             if let Some(auto) = auto {
-                auto.device_error.get_or_insert(e);
+                auto.device_error.get_or_insert_with(|| e.to_string());
             }
             false
         }
@@ -1641,7 +1665,7 @@ fn run_inner(
     let scan_on_device = match options.backend {
         Backend::Cpu => false,
         Backend::Cuda => {
-            device.ready(&mut memory).map_err(anyhow::Error::msg)?;
+            device.ready(&mut memory)?;
             true
         }
         Backend::Auto => {
@@ -1733,7 +1757,6 @@ fn run_inner(
         .map(|r| per_query[r.clone()].iter().sum::<usize>())
         .max()
         .unwrap_or(0);
-    let prefilter = matches!(options.mode, Mode::Gapped) && !options.keep_contained;
     let estimated_seed_buffer_bytes = batches
         .iter()
         .map(|r| {
@@ -1762,29 +1785,71 @@ fn run_inner(
         query_ranks: ranks(queries.iter().map(|q| q.id.as_str())),
         subject_ranks: ranks(db.manifest.sequences.iter().map(|s| s.id.as_str())),
     };
+    #[cfg(feature = "cuda")]
+    let tables = if cuda_anchors && seed_count > 0 {
+        let gpu = anyhow::Context::context(scanner.as_ref(), "missing CUDA scanner")?;
+        Some(crate::cuda::anchors::Tables::new(
+            gpu,
+            &index,
+            batches.len() > 1,
+        )?)
+    } else {
+        None
+    };
     // Batches are extended in order; while one is, the next one's seeds are
     // generated and prepared on another thread. Only the first batch's
     // generation delays extension: it counts as seeding.
-    let prep = |range: Range<usize>| {
+    #[cfg(not(feature = "cuda"))]
+    let scanner = None::<()>;
+    #[cfg(feature = "cuda")]
+    type Scanner = crate::cuda::GpuScanner;
+    #[cfg(not(feature = "cuda"))]
+    type Scanner = ();
+    let prep = |range: Range<usize>, _gpu: Option<&Scanner>| -> Result<_> {
+        #[cfg(feature = "cuda")]
+        let select = |rows: crate::cuda::anchors::Input<'_>| -> Result<_> {
+            let mut out = Vec::new();
+            let scanner = anyhow::Context::context(_gpu, "missing CUDA scanner")?;
+            let Some(tables) = tables.as_ref() else {
+                return Ok(Prepared::Anchors(Vec::new()));
+            };
+            crate::cuda::anchors::select(scanner, tables, options, rows, |seed, score| {
+                out.push(Anchor { seed, score });
+            })?;
+            Ok(Prepared::Anchors(order_anchors(out)))
+        };
         let t = Instant::now();
         if prefilter {
             if let Some(packed) = query_words.compact_seeds(&matches, &per_query, range.clone()) {
                 let generation = t.elapsed().as_secs_f64();
-                return (
+                #[cfg(feature = "cuda")]
+                if cuda_anchors {
+                    let rows = crate::cuda::anchors::Input::Compact(&packed);
+                    return Ok((select(rows)?, generation));
+                }
+                return Ok((
                     Prepared::Anchors(compact_anchors(&ctx, &packed)),
                     generation,
-                );
+                ));
             }
         }
         let seeds = query_words.seeds(&matches, &per_query, range);
         let generation = t.elapsed().as_secs_f64();
-        (prepare(&ctx, seeds), generation)
+        #[cfg(feature = "cuda")]
+        if cuda_anchors {
+            let rows = crate::cuda::anchors::Input::Wide(&seeds);
+            return Ok((select(rows)?, generation));
+        }
+        Ok((prepare(&ctx, seeds), generation))
     };
     let first_seeds: usize = batches
         .first()
         .map_or(0, |r| per_query[r.clone()].iter().sum());
     let mut batches = batches.into_iter();
-    let first = batches.next().map(prep);
+    let first = batches
+        .next()
+        .map(|r| prep(r, scanner.as_ref()))
+        .transpose()?;
     let generation = first.as_ref().map_or(0.0, |n| n.1);
     let device_dp = match options.backend {
         Backend::Cpu => false,
@@ -1931,6 +1996,7 @@ fn run_inner(
             };
             let wave_pool = pools.as_ref().map(|p| &p.waves);
             let prep_pool = pools.as_ref().and_then(|p| p.prep.as_ref());
+            let prep = |r| prep(r, scanner.as_ref());
             let mut next = first;
             while let Some((prepared, _)) = next.take() {
                 let (extended, following) = std::thread::scope(|inner| {
@@ -1952,7 +2018,7 @@ fn run_inner(
                 candidates.extend(c);
                 extensions += e;
                 next = match following {
-                    Some(Ok(n)) => Some(n),
+                    Some(Ok(n)) => Some(n?),
                     Some(Err(panic)) => std::panic::resume_unwind(panic),
                     None => None,
                 };
@@ -1960,7 +2026,6 @@ fn run_inner(
             let stats = waves.map(|w| WaveStats {
                 runs: w.runs,
                 waves: w.waves,
-                cpu_fallback: w.cpu_fallback,
                 seconds: w.seconds,
                 wait_seconds: w.wait_seconds,
             });
@@ -2029,6 +2094,11 @@ fn run_inner(
         masked_words: options.max_word_occurrences.map(|_| masking.words),
         masked_word_occurrences: options.max_word_occurrences.map(|_| masking.occurrences),
         seed_count,
+        anchor_backend: prefilter.then_some(if cuda_anchors { "cuda" } else { "cpu" }),
+        #[cfg(feature = "cuda")]
+        anchor_h2d_bytes: cuda_anchors.then(|| tables.as_ref().map_or(0, |t| t.h2d_bytes())),
+        #[cfg(not(feature = "cuda"))]
+        anchor_h2d_bytes: None,
         largest_seed_batch,
         estimated_seed_buffer_bytes,
         candidate_record_bytes,
@@ -2046,7 +2116,7 @@ fn run_inner(
         extension_seconds,
         dp_runs: wave_stats.map(|w| w.runs),
         dp_waves: wave_stats.map(|w| w.waves),
-        dp_cpu_fallback: wave_stats.map(|w| w.cpu_fallback),
+        dp_cpu_fallback: wave_stats.map(|_| 0),
         dp_init_seconds,
         dp_seconds: wave_stats.map(|w| w.seconds),
         dp_wait_seconds: wave_stats.map(|w| w.wait_seconds),
@@ -2099,4 +2169,110 @@ pub fn write_tsv<W: Write + ?Sized>(out: &mut W, result: &SearchResult) -> Resul
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cuda_wave_tests {
+    use super::*;
+
+    struct EmptyBatches<'a>(&'a mut usize);
+
+    impl SideDp for EmptyBatches<'_> {
+        fn submit(&mut self, tasks: Vec<(usize, Side)>) -> Result<()> {
+            assert!(tasks.is_empty());
+            Ok(())
+        }
+
+        fn receive(&mut self) -> Result<(SideResults, f64)> {
+            *self.0 += 1;
+            Ok((SideResults::Owned(Vec::new()), 0.0))
+        }
+    }
+
+    #[test]
+    fn only_required_extensions_fail_and_pending_batches_are_drained() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("s.fa");
+        let db_path = tmp.path().join("db");
+        std::fs::write(&input, ">s\nAAAAAAAA\n").unwrap();
+        crate::db::build(&input, &db_path).unwrap();
+        let db = crate::db::load(&db_path).unwrap();
+        let queries = [FastaRecord {
+            id: "q".into(),
+            description: String::new(),
+            sequence: b"AAAAAAAA".to_vec(),
+        }];
+        let index = QueryIndex::new(&queries, 4, Strand::Plus, false).unwrap();
+        let ctx = Context {
+            db: &db,
+            queries: &queries,
+            index: &index,
+            options: &Options {
+                mode: Mode::Gapped,
+                word_size: 4,
+                min_score: 0,
+                ..Options::default()
+            },
+            query_ranks: vec![0],
+            subject_ranks: vec![0],
+        };
+        // The first query word at the subject's end needs no DP in either
+        // direction. At the subject's start, it needs a right extension.
+        let empty = Seed {
+            oriented: 0,
+            subject: 0,
+            q0: 0,
+            s0: 4,
+        };
+        let rejected = Seed { s0: 0, ..empty };
+        let check = |seeds: [Seed; 2], groups: Vec<Range<usize>>| {
+            let mut received = 0;
+            let batches = groups.len();
+            let mut waves = Waves::new(Box::new(EmptyBatches(&mut received)), Box::new(|_| false));
+            let result = extend_in_waves(
+                &ctx,
+                &seeds,
+                groups,
+                || false,
+                |covered, _| *covered,
+                |_, _| (),
+                |covered, ()| *covered = true,
+                &mut waves,
+            );
+            assert_eq!(waves.runs, 2);
+            drop(waves);
+            assert_eq!(received, batches);
+            result
+        };
+        let seeds = [empty, rejected];
+        let (hits, count) = check(seeds, runs(&seeds, pair_key)).unwrap();
+        assert_eq!((hits.len(), count, hits[0].length), (1, 1, 4));
+        let Err(error) = check([rejected, empty], vec![0..1, 1..2]) else {
+            panic!("required CUDA extension silently accepted");
+        };
+        assert!(error.is::<CudaExtensionLimit>());
+        assert_eq!(error.to_string(), "CUDA extension limit exceeded");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn missing_context_is_distinct_from_memory_admission_failure() {
+        let warm = Warm::default();
+        warm.handle.set(Some(std::thread::spawn(|| None)));
+        let mut device = Device::new(&warm, 7);
+        let mut plan = crate::memory::MemoryPlan {
+            database_bytes: 2,
+            limit_bytes: Some(1),
+            ..Default::default()
+        };
+        let error = device.ready(&mut plan).unwrap_err();
+        assert!(error.to_string().contains("VRAM budget"));
+        plan.limit_bytes = None;
+        let error = device.ready(&mut plan).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CudaInitializationFailed>().unwrap().0,
+            7
+        );
+        assert_eq!(error.to_string(), "CUDA device 7 initialization failed");
+    }
 }

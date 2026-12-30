@@ -8,6 +8,9 @@ use serde_json::{json, Value};
 pub(crate) mod frontend;
 #[path = "protein_route.rs"]
 mod protein_route;
+pub(crate) use protein_route::protein_memory;
+#[path = "route_report.rs"]
+mod report;
 use std::{
     collections::BTreeMap,
     fs,
@@ -65,6 +68,8 @@ pub(super) struct Args {
     /// Without this option only the JSON plan is printed. Never overwrites.
     #[arg(long, short)]
     out: Option<PathBuf>,
+    #[arg(skip)]
+    explain: bool,
     #[arg(long, default_value = "blastn")]
     blastn: PathBuf,
     #[arg(long, default_value = "minimap2")]
@@ -172,6 +177,8 @@ struct Row {
     #[serde(default)]
     required_bytes: u64,
     #[serde(default)]
+    anchor_h2d_bytes: u64,
+    #[serde(default)]
     advantage_ms: Option<f64>,
     fallback_engine: Option<Engine>,
 }
@@ -205,6 +212,24 @@ impl Profile {
         );
         Ok(())
     }
+    fn outside(&self, plan: &mut Value) -> Route {
+        plan["reason"] = "outside_calibration".into();
+        if self.exact_only {
+            let batches: Vec<_> = self
+                .decisions
+                .iter()
+                .filter_map(|r| {
+                    let lo = r.min_length?.max(r.length - r.length / 10);
+                    let hi = r.max_length?.min(r.length.saturating_add(r.length / 10));
+                    (lo <= hi && lo > 0 && r.count > 0)
+                        .then(|| json!({"count":r.count,"min_length":lo,"max_length":hi}))
+                })
+                .collect();
+            plan["measured_batches"] = batches.into();
+        }
+        Route::External(None)
+    }
+
     fn nearest(&self, count: usize, min: usize, max: usize) -> Option<&Row> {
         if self.exact_only {
             return self.decisions.iter().find(|row| {
@@ -407,8 +432,7 @@ fn classify(
     };
     let Some(records) = records else {
         plan["query_scan_complete"] = false.into();
-        plan["reason"] = "outside_calibration".into();
-        return Ok(Route::External(None));
+        return Ok(profile.outside(plan));
     };
     plan["query_scan_complete"] = true.into();
     let count = records.len();
@@ -418,8 +442,7 @@ fn classify(
     plan["min_length"] = min.into();
     plan["max_length"] = max.into();
     let Some(row) = profile.nearest(count, min, max) else {
-        plan["reason"] = "outside_calibration".into();
-        return Ok(Route::External(None));
+        return Ok(profile.outside(plan));
     };
     let Some(engine) = row.engine else {
         plan["reason"] = "no_validated_engine".into();
@@ -471,6 +494,7 @@ fn classify(
         "invalid GPU memory measurement; recalibrate"
     );
     plan["required_bytes"] = row.required_bytes.into();
+    plan["calibrated_anchor_h2d_bytes"] = row.anchor_h2d_bytes.into();
     plan["gapped_flank"] = json!(profile.gapped_flank);
     for key in ["total_bytes", "h2d_gbps", "db_read_ms"] {
         plan[key] = profile.hardware[key].clone();
@@ -505,7 +529,9 @@ fn classify(
                 .map(|v| v.size)
                 .context("missing packed DB")
         };
-        let bytes = packed("gp/sequences.2bit")?.saturating_add(packed("gp/ambiguity.bitset")?);
+        let bytes = packed("gp/sequences.2bit")?
+            .saturating_add(packed("gp/ambiguity.bitset")?)
+            .saturating_add(row.anchor_h2d_bytes);
         let penalty = io_penalty(&profile.hardware, &current, bytes)?;
         plan["estimated_extra_io_ms"] = penalty.into();
         if row.advantage_ms.is_some_and(|ms| penalty >= ms) {
@@ -538,6 +564,12 @@ fn device_fallback(plan: &Value, name: &str, free: u64, total: u64) -> Option<&'
 #[cfg(feature = "cuda")]
 fn cuda_driver_fallback(error: &anyhow::Error) -> Option<&'static str> {
     use cudarc::driver::{result::DriverError, sys::CUresult::*};
+    if error.is::<gpublast::search::CudaExtensionLimit>() {
+        return Some("cuda_extension_limit");
+    }
+    if error.is::<gpublast::search::CudaInitializationFailed>() {
+        return Some("cuda_unavailable");
+    }
     // A working context does not guarantee the driver can load our PTX.
     // Invalid kernels and execution failures must still reach the caller.
     match error.downcast_ref::<DriverError>()?.0 {
@@ -620,8 +652,14 @@ fn try_cuda(
         return Ok(Some("incomplete_gpu_output"));
     }
     if result.stats.dp_cpu_fallback != Some(0) {
-        return Ok(Some("cpu_dp_fallback"));
+        return Ok(Some("cuda_extension_limit"));
     }
+    ensure!(
+        result.stats.anchor_backend == Some("cuda"),
+        "missing CUDA anchor stage"
+    );
+    plan["anchor_backend"] = "cuda".into();
+    plan["anchor_h2d_bytes"] = json!(result.stats.anchor_h2d_bytes);
     if a.unified {
         let engine = plan["engine"].as_str().context("missing CUDA engine")?;
         let mut count = 0;
@@ -752,7 +790,7 @@ fn run_from(a: Args, start: Instant) -> Result<()> {
             plan["provider"] = "GPUBLAST".into();
             plan["engine"] = serde_json::to_value(engine)?;
             if a.out.is_none() {
-                println!("{plan}");
+                report::print(a.explain, &plan);
                 return Ok(());
             }
             #[cfg(feature = "cuda")]
@@ -762,7 +800,7 @@ fn run_from(a: Args, start: Instant) -> Result<()> {
                     plan["reason"] = reason.into();
                 } else {
                     plan["total_ms"] = (start.elapsed().as_secs_f64() * 1000.0).into();
-                    println!("{plan}");
+                    report::print(a.explain, &plan);
                     return Ok(());
                 }
             }
@@ -895,7 +933,7 @@ fn run_from(a: Args, start: Instant) -> Result<()> {
         plan["executed"] = true.into();
         plan["total_ms"] = (start.elapsed().as_secs_f64() * 1000.0).into();
     }
-    println!("{plan}");
+    report::print(a.explain, &plan);
     Ok(())
 }
 
@@ -940,6 +978,7 @@ mod tests {
             profile: Some(root.join("fixture.json")),
             threads: None,
             out: None,
+            explain: false,
             blastn: "blastn".into(),
             minimap2: "minimap2".into(),
         };
@@ -1049,6 +1088,16 @@ mod tests {
             assert_eq!(records[0].id, "q");
             assert_eq!(records[0].sequence, vec![b'A'; 150]);
         }
+        for len in [130, 156] {
+            fs::write(&args.query, format!(">q\n{}\n", "A".repeat(len))).unwrap();
+            let (r, p) = classify_fixture(&args, &profile).unwrap();
+            assert_eq!(r, Route::External(None));
+            assert_eq!(
+                p["measured_batches"],
+                json!([{"count":1,"min_length":146,"max_length":155}])
+            );
+            assert_eq!(p["query_scan_complete"], len == 130);
+        }
     }
 
     #[test]
@@ -1132,6 +1181,27 @@ mod tests {
             assert_eq!(choice, Route::External(Some(Engine::Sr)));
             assert_eq!(plan["reason"], reason);
         }
+    }
+
+    #[test]
+    fn transfer_penalty_counts_anchor_traffic_only_at_a_reduced_rate() {
+        let (dir, args, mut profile) = fixture();
+        profile["decisions"][0]["anchor_h2d_bytes"] = json!(12_000_000);
+        let mut current = profile["hardware"].clone();
+        let path = dir.path().join("current-hardware.json");
+        fs::write(&path, current.to_string()).unwrap();
+        let (_, plan) = classify_fixture(&args, &profile).unwrap();
+        assert_eq!(plan["estimated_extra_io_ms"], 0.);
+        assert_eq!(plan["calibrated_anchor_h2d_bytes"], 12_000_000);
+        current["h2d_gbps"] = json!(2.);
+        fs::write(&path, current.to_string()).unwrap();
+        let (route, plan) = classify_fixture(&args, &profile).unwrap();
+        assert_eq!(route, Route::External(Some(Engine::Sr)));
+        assert_eq!(plan["reason"], "transfer_cost");
+        let extra = plan["estimated_extra_io_ms"].as_f64().unwrap();
+        assert!((3.0..3.001).contains(&extra));
+        profile["decisions"][0]["anchor_h2d_bytes"] = json!(-1);
+        assert!(classify_fixture(&args, &profile).is_err());
     }
 
     #[test]
@@ -1237,6 +1307,18 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
+    fn capacity_and_initialization_errors_route_by_type() {
+        use gpublast::search::{CudaExtensionLimit, CudaInitializationFailed};
+        let limit = anyhow::Error::new(CudaExtensionLimit).context("search");
+        assert_eq!(cuda_driver_fallback(&limit), Some("cuda_extension_limit"));
+        let init = anyhow::Error::new(CudaInitializationFailed(0)).context("search");
+        assert_eq!(cuda_driver_fallback(&init), Some("cuda_unavailable"));
+        let unknown = anyhow::anyhow!("CUDA extension limit exceeded");
+        assert_eq!(cuda_driver_fallback(&unknown), None);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
     fn routed_cuda_recognizes_driver_and_jit_incompatibilities() {
         use cudarc::driver::{result::DriverError, sys::CUresult::*};
         for code in [
@@ -1319,6 +1401,7 @@ mod tests {
                     min_length: Some(146),
                     max_length: Some(155),
                     required_bytes: 0,
+                    anchor_h2d_bytes: 0,
                     count: 1,
                     engine: Some(Engine::Gp11),
                     advantage_ms: None,
@@ -1329,6 +1412,7 @@ mod tests {
                     min_length: Some(146),
                     max_length: Some(155),
                     required_bytes: 0,
+                    anchor_h2d_bytes: 0,
                     count: 8,
                     engine: None,
                     advantage_ms: None,
@@ -1339,6 +1423,7 @@ mod tests {
                     min_length: Some(146),
                     max_length: Some(155),
                     required_bytes: 0,
+                    anchor_h2d_bytes: 0,
                     count: 16,
                     engine: Some(Engine::Sr),
                     advantage_ms: None,

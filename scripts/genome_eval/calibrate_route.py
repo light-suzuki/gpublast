@@ -108,7 +108,7 @@ def verify_panel(row, path, fmt, truth):
         raise ValueError(f"panel metrics differ from measured output: {path}")
 
 
-def read(logs, bundle, task_name, engines):
+def read(logs, bundle, task_name, engines, *, once=False):
     from origin_metrics import panel_counts
     from route_benchmark import (QUICK_LENGTHS, batch_sizes, blast_usage_report, capacity_reason,
                                  cuda_budget, cuda_settings, digest)
@@ -124,6 +124,7 @@ def read(logs, bundle, task_name, engines):
     executables = {}
     reporting = blast_usage_report()
     budgets = collections.defaultdict(int)
+    transfers = collections.defaultdict(dict)
     hardware = json.loads((bundle / "hardware.json").read_text())
     hardware_id = digest(bundle / "hardware.json")
     if (hardware.get("status") != "ok" or not hardware.get("name")
@@ -149,6 +150,8 @@ def read(logs, bundle, task_name, engines):
             if (engine not in TOOLS or row["split"] not in ("train", "test")
                     or (purpose == "local" and engine == "gp15")):
                 raise ValueError("unrecognized trial")
+            if once and (type(row.get("run")) is not int or row["run"] != 0):
+                raise ValueError("--once accepts only run 0 for each engine and input")
             if engine not in engines:
                 continue
             if (any(type(row.get(k)) is not int or row[k] < 1 for k in ("threads", "length", "count"))
@@ -209,6 +212,11 @@ def read(logs, bundle, task_name, engines):
                     verify_panel(row, rejected, fmt, truth)
                     continue
                 budgets[engine] = max(budgets[engine], required)
+                # Use the largest complete transfer across both splits for this
+                # batch and engine. This is traffic, not a VRAM requirement.
+                if "anchor_h2d_bytes" in row["stats"]:
+                    sizes = transfers[length, count]
+                    sizes[engine] = max(sizes.get(engine, 0), row["stats"]["anchor_h2d_bytes"])
             elif row.get("backend") is not None or row.get("settings") or row.get("stats"):
                 raise ValueError("unexpected GPU settings on external tool")
             trial = row["sha256"], metrics, row["panel"]
@@ -222,10 +230,11 @@ def read(logs, bundle, task_name, engines):
                 verify_panel(row, path, fmt, truth)
                 quality.setdefault((split, length), {})[engine] = metrics
                 files[split, length, engine] = path
-    if (len(threads) != 1 or len(gp_versions) != 1 or len(flanks) > 1
-            or any(len(v) < 3 or set(v) != set(range(len(v))) for key, v in samples.items()
-                   if key not in limits)):
-        raise ValueError("use one GPUBLAST version, flank, thread count and at least three repeats from run 0")
+    if len(threads) != 1 or len(gp_versions) != 1 or len(flanks) > 1:
+        raise ValueError("use one GPUBLAST version, flank and thread count")
+    if not once and any(len(v) < 3 or set(v) != set(range(len(v))) for key, v in samples.items()
+                        if key not in limits):
+        raise ValueError("use at least three repeats from run 0, or --once for single-run timings")
     shapes = sorted({k[1:3] for k in samples.keys() | limits.keys()})
     times = {key: statistics.median(v.values()) for key, v in samples.items() if key not in limits}
     # Older map logs have no k=15 trials. Once any is present, require the full grid.
@@ -268,7 +277,7 @@ def read(logs, bundle, task_name, engines):
                    indexes=info["files"], gp_backend="cuda", gp_version=gp_versions.pop(),
                    blast_usage_report=reporting, gapped_flank=next(iter(flanks), None),
                    hardware=hardware, required_bytes=dict(budgets), decisions=[])
-    return shapes, times, quality, profile, engines, rejected_by_shape
+    return shapes, times, quality, profile, engines, rejected_by_shape, transfers
 
 
 def measured_choice(profile, controls, entry, allowed=None):
@@ -296,6 +305,8 @@ def measured_choice(profile, controls, entry, allowed=None):
     decision = dict(engine=selected, required_bytes=needed)
     if selected and selected.startswith("gp"):
         decision["fallback_engine"] = other
+        if selected in entry.get("anchor_h2d_bytes", {}):
+            decision["anchor_h2d_bytes"] = entry["anchor_h2d_bytes"][selected]
         if other is not None:
             decision["advantage_ms"] = min(data[k] - data[selected]
                                            for data in (train, test) for k in alternatives)
@@ -303,10 +314,10 @@ def measured_choice(profile, controls, entry, allowed=None):
     return decision
 
 
-def calibrate(logs, bundle, task):
+def calibrate(logs, bundle, task, *, once=False):
     engines = {"map": TOOLS, "blastn": ("blastn", "gp11"), "megablast": ("megablast", "gp28")}[task]
     controls = engines[:4] if task == "map" else engines[:1]
-    shapes, times, quality, profile, engines, rejected = read(logs, bundle, task, engines)
+    shapes, times, quality, profile, engines, rejected, transfers = read(logs, bundle, task, engines, once=once)
     predictions = {}
     for k in engines:
         observed = {s: times[("train", *s, k)] for s in shapes if k not in rejected[s]}
@@ -331,6 +342,9 @@ def calibrate(logs, bundle, task):
         entry = dict(length=length, count=count, table=table, lasso=lasso,
                      train_eligible=sorted(training), test_eligible=sorted(held_out),
                      train_ms=train, test_ms=test)
+        sizes = {k: v for k, v in transfers[length, count].items() if k not in unavailable}
+        if sizes:
+            entry["anchor_h2d_bytes"] = sizes
         if unavailable:
             entry["capacity_rejected"] = unavailable
         decision = dict(length=length, count=count, **measured_choice(profile, controls, entry))
@@ -348,10 +362,11 @@ if __name__ == "__main__":
     p.add_argument("logs", nargs="+", type=Path)
     p.add_argument("--bundle", type=Path, required=True)
     p.add_argument("--task", choices=["map", "blastn", "megablast"], required=True)
+    p.add_argument("--once", action="store_true", help="require only run 0 for every engine and input")
     p.add_argument("--profile", required=True, type=Path)
     p.add_argument("--report", required=True, type=Path)
     args = p.parse_args()
-    profile, report = calibrate(args.logs, args.bundle, args.task)
+    profile, report = calibrate(args.logs, args.bundle, args.task, once=args.once)
     for path, data in [(args.report, report), (args.profile, profile)]:
         with path.open("x") as handle:
             json.dump(data, handle, indent=2)

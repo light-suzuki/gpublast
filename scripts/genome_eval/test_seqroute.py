@@ -31,6 +31,8 @@ def check_native(root, binary):
         args = [task, "--blast-db", prefix, "-q", q, "-t", THREADS]
         result, data = run_file(root, binary, args, task + ".native")
         assert result["provider"] == "BLAST+" and result["format"] == "blast-outfmt6"
+        text = run(root, [binary, *args, "--explain"]).decode()
+        assert "Plan only" in text and f"BLAST+ ({task})" in text and "-o FILE" in text, text
         assert result["task"] == task and result["reason"] == "native"
         assert data == direct(root, task), task
         if task in ("blastp", "blastx", "tblastn", "tblastx"):
@@ -66,6 +68,10 @@ def check_dna(root, binary):
         assert result["engine"] == engine and result["task"] == "map"
         assert result["provider"] == ("minimap2" if paf else "BLAST+")
         assert result["format"] == "hits-tsv"
+        shown = root / (engine + ".explained.tsv")
+        text = run(root, [binary, *args, "--explain", "-o", shown]).decode()
+        assert f"{result['provider']} ({engine})" in text and "Total" in text and "Hits" in text
+        assert "Plan only" not in text and "hits-tsv" in text and shown.read_bytes() == data
         rows = [r.split("\t") for r in data.decode().splitlines()]
         assert rows[0] == HEADER and result["hits"] == len(rows) - 1
         assert all(len(r) == 10 and r[-1] == engine and r[-2] == ("AS" if paf else "bitscore")

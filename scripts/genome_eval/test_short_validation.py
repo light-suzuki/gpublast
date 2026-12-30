@@ -96,6 +96,9 @@ class ShortReadCheck(unittest.TestCase):
         self.setup_profile("extended", False)
         small = self.candidate(32, 11)
         large = self.candidate(176)
+        for row, entry in zip((small, large), self.report["comparison"]):
+            row["anchor_h2d_bytes"] = 500
+            entry["anchor_h2d_bytes"] = dict(gp11=700, gp15=500)
         distant = self.candidate(16, length=1000)
         unchanged = distant.copy()
         self.assertEqual(self.verify(), 6)
@@ -103,7 +106,7 @@ class ShortReadCheck(unittest.TestCase):
         self.assertEqual(distant, unchanged)
         self.assertEqual(small, dict(length=150, count=32, engine="blastn", required_bytes=0))
         self.assertEqual(large, dict(length=150, count=176, engine="gp11", required_bytes=104,
-                                     advantage_ms=2, fallback_engine="blastn"))
+                                     advantage_ms=2, fallback_engine="blastn", anchor_h2d_bytes=700))
         self.assertEqual(self.report["comparison"][0]["provisional"], "gp15")
         record = self.report["short_read_check"]
         self.assertEqual(record["count"], 176)
