@@ -100,9 +100,12 @@ minimap2 の PAF を使う場合は `-x sr` または `-x map-ont` を指定し�
 .\gpublast.exe route --task blastp --best-hit --bundle measured-aa -q peptides.fa -o best.tsv
 ```
 
-GPU が選ばれた場合、ヒットがなかったクエリはまとめて BLAST+ で再検索します。
-実行結果の JSON にある `native_recovered_rows` は、再検索で加わった行の番号です。見出しを除いた最初の行を1と数えます。
-ヒットが出たクエリの順位は再検査しません。測定用の入力で一致しても、新しい入力での一致は保証できません。
+GPU が選ばれた場合、ヒットがなかったクエリをまとめて BLAST+ で再検索します。
+`tblastx` では、同じ最上位の対象に対して素点が並び、クエリか検索先の鎖の向きが異なる場合も、この再検索に含めます。
+実行結果の JSON では、`deferred_strand_ties` がこの同点の件数、`cuda_misses` がヒットのなかった件数です。
+`native_recovered_rows` は再検索で得た行の番号で、見出しを除いた最初の行を1と数えます。
+GPU が候補から外した対象に、もっと強い一致がある場合は見落とすことがあります。
+更新後は新しいフォルダーで `bench` を実行してください。古い設定での `tblastx` は BLAST+ を使います。
 全ヒットや BLAST+ の統計が必要な場合は、例えば `route --task blastp --blast-db PREFIX -q peptides.fa -o all.tsv` で既存の BLAST+ データベースを指定します。
 
 ## プライマーの向き

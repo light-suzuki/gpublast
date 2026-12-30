@@ -1,6 +1,6 @@
 # GPUBLAST
 
-**0.9.0-alpha.2** · [Downloads](https://github.com/light-suzuki/gpublast/releases) · [日本語の使い方](docs/QUICKSTART.ja.md) · [One-shot measurements](docs/PERFORMANCE_0_9.md)
+**0.9.0-alpha.3** · [Downloads](https://github.com/light-suzuki/gpublast/releases) · [日本語の使い方](docs/QUICKSTART.ja.md) · [One-shot measurements](docs/PERFORMANCE_0_9.md)
 
 Search DNA and proteins on an NVIDIA GPU, map independent reads, or
 let `route` choose between CUDA, BLAST+ and minimap2 using measurements on
@@ -83,8 +83,9 @@ After upgrading, run `bench` in a fresh directory to measure this version.
 
 For proteins, calibrate with representative queries against the actual
 target. `--best-hit` reports one subject per query with a hit. A CUDA
-decision checks all unmatched queries together with native BLAST+. The
-benchmark counts that extra work. [Selection and limits](docs/PROTEIN.md).
+decision sends unmatched queries to BLAST+ in one batch. For `tblastx`,
+that batch includes ties for the top subject with conflicting strand
+directions. The benchmark counts this extra work. [Selection and limits](docs/PROTEIN.md).
 
 ```sh
 gpublast bench --task blastp -r proteins.fa -q representative.fa -o measured-aa

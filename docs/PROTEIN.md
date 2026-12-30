@@ -72,8 +72,12 @@ tests up to three thread counts unless `-t` specifies one.
   per subject. Composition-based statistics are disabled except for tblastx.
   Sum statistics are disabled for translated searches. The GPU uses
   `--fast --ungapped-cutoff 38 --min-score 1 -N 1 -e 1e-5`. Queries with
-  **no CUDA hit** are collected in one FASTA and checked together by the
-  same native command. Timing includes writing and searching this subset.
+  **no CUDA hit** go into one FASTA for a single BLAST+ check. With
+  `tblastx`, the same batch also includes queries whose top subject has
+  frame pairs tied for the highest raw score with different query or
+  subject strands. A higher scoring match or a different winning subject
+  supersedes earlier ties. Timing includes preparing and searching the batch.
+  Direct searches keep their existing frame selection and do not invoke BLAST+.
 * Each panel must have stable top results in three fresh runs, at least
   eight positives, identical top subject IDs, strand directions and
   no-hit decisions, sufficient free VRAM and at least 5% time savings
@@ -94,11 +98,18 @@ The output TSV contains a header and one row per query with a hit, in
 query-ID order. Highest raw score wins, then lexicographically smallest
 subject ID among returned hits. The report gives the two IDs, raw score,
 query and subject endpoints, E-value and bit score. JSON records
-`native_rechecks` and `native_recovered` for the combined path.
+`native_rechecks` and `native_recovered` for the combined path. For a
+CUDA `tblastx` run, `deferred_strand_ties` and `cuda_misses` distinguish
+strand conflicts from queries without a CUDA hit. Their sum is
+`native_rechecks`. A recheck can return no hit.
+The new `tblastx` profile uses version 4. Recalibrate in a new directory
+when upgrading. Earlier profiles select native BLAST+.
 `native_recovered_rows` lists the 1-based **data** rows contributed by
 BLAST+ (exclude the header). Their scores and statistics come from BLAST+.
-A CUDA hit with a different, better subject missed by the filter is **not**
-rechecked. Agreement on past queries cannot guarantee agreement on new ones.
+A filtered-out subject can score better than a retained CUDA hit.
+The extra check cannot detect every such case, conflicts outside the
+candidate set, or all ties between different subjects. Accuracy on new
+queries depends on how well the calibration panels represent them.
 
 ### Updating transfer measurements
 

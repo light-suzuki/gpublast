@@ -32,6 +32,12 @@ impl Task {
 }
 
 #[cfg(feature = "cuda")]
+pub(crate) enum Outcome {
+    Complete { deferred: usize },
+    Fallback(&'static str),
+}
+
+#[cfg(feature = "cuda")]
 pub(crate) fn for_routing(
     query: &std::path::Path,
     db: std::path::PathBuf,
@@ -39,7 +45,8 @@ pub(crate) fn for_routing(
     threads: u32,
     task: Task,
     records: &[gpublast::fasta::FastaRecord],
-) -> anyhow::Result<()> {
+    inspect: impl FnOnce(&cudarc::driver::CudaContext) -> Option<&'static str>,
+) -> anyhow::Result<Outcome> {
     engine::run_with_records(
         Args {
             io: local::Args {
@@ -63,9 +70,11 @@ pub(crate) fn for_routing(
             gpu_evalues: false,
             fast: true,
             ungapped_cutoff: 38,
+            defer_strand_ties: matches!(task, Task::Tblastx),
         },
         task,
         Some(records),
+        inspect,
     )
 }
 
@@ -97,6 +106,9 @@ pub(crate) struct Args {
     /// Ungapped BLOSUM62 score required by --fast. Lower to retain weaker candidates.
     #[arg(long, requires = "fast", default_value_t = 38, value_parser = clap::value_parser!(i32).range(1..=4096), help_heading = "Alignment")]
     ungapped_cutoff: i32,
+    // Internal benchmark only. The caller must send withheld queries to BLAST+.
+    #[arg(long = "internal-defer-strand-ties", hide = true, requires = "stats")]
+    defer_strand_ties: bool,
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -112,7 +124,7 @@ mod engine {
     use super::{
         device::{Device, Pair, Trace},
         sequence::Catalog,
-        Args, Task,
+        Args, Outcome, Task,
     };
     use crate::local::{Format, Row};
     use anyhow::{ensure, Context, Result};
@@ -188,23 +200,44 @@ mod engine {
         estimate: Option<Estimate>,
     }
 
-    fn search(a: &Args, gpu: &mut Device, q: &Catalog, s: &Catalog) -> Result<Vec<Row>> {
-        let min = a.io.min_score.unwrap_or(20);
-        let mut rows = Vec::new();
-        let mut pending = Vec::new();
-        let mut qpos = 0;
-        let (mut first, mut end, mut masks) = (0, 0, Vec::new());
-        let check_trace = a.io.min_identity > 0. || a.io.min_coverage > 0.;
-        let top_only = !check_trace && a.io.max_target_seqs == 1;
-        let order = |r: &Ranked| {
-            let c = r.hit;
+    impl Ranked {
+        fn order<'a>(&self, s: &'a Catalog) -> (Reverse<i32>, &'a str, usize, usize) {
+            let c = self.hit;
             (
                 Reverse(c.score),
                 s.names[c.pair.s.record].as_str(),
                 c.pair.q.offset,
                 c.pair.s.offset,
             )
-        };
+        }
+
+        fn consider(&mut self, next: Self, s: &Catalog, tied: Option<&mut bool>) {
+            let better = next.order(s) < self.order(s);
+            if let Some(tied) = tied {
+                let (a, b) = (self.hit.pair, next.hit.pair);
+                if self.hit.score == next.hit.score && a.s.record == b.s.record {
+                    *tied |= (a.q.frame < 0, a.s.frame < 0) != (b.q.frame < 0, b.s.frame < 0);
+                } else if better {
+                    // A new best subject or score supersedes every earlier tie.
+                    *tied = false;
+                }
+            }
+            if better {
+                *self = next;
+            }
+        }
+    }
+
+    fn search(a: &Args, gpu: &mut Device, q: &Catalog, s: &Catalog) -> Result<(Vec<Row>, usize)> {
+        let min = a.io.min_score.unwrap_or(20);
+        let mut rows = Vec::new();
+        let mut deferred = 0;
+        let mut pending = Vec::new();
+        let mut qpos = 0;
+        let (mut first, mut end, mut masks) = (0, 0, Vec::new());
+        let check_trace = a.io.min_identity > 0. || a.io.min_coverage > 0.;
+        let top_only = !check_trace && a.io.max_target_seqs == 1;
+        let order = |r: &Ranked| r.order(s);
         // Without traceback filters, keep just the index of each subject's
         // best frame. The single best hit needs no per-subject storage.
         let mut best = (!check_trace && !top_only).then(|| vec![usize::MAX; s.names.len()]);
@@ -213,6 +246,7 @@ mod engine {
         let mut ranked = Vec::<Ranked>::new();
         for frames in q.frames.chunk_by(|a, b| a.record == b.record) {
             ranked.clear();
+            let mut tied = false;
             // Apply score and E-value cutoffs within a frame before choosing a
             // subject. Identity and coverage can only be tested after traceback.
             let mut score = |gpu: &mut Device, pairs: &[Pair]| -> Result<()> {
@@ -251,9 +285,7 @@ mod engine {
                     let entry = Ranked { hit: c, estimate };
                     if top_only {
                         if let Some(winner) = ranked.first_mut() {
-                            if order(&entry) < order(winner) {
-                                *winner = entry;
-                            }
+                            winner.consider(entry, s, a.defer_strand_ties.then_some(&mut tied));
                             continue;
                         }
                     } else if let Some(slots) = &mut best {
@@ -300,6 +332,11 @@ mod engine {
             if !pending.is_empty() {
                 score(gpu, &pending)?;
                 pending.clear();
+            }
+            // Only the final winner matters, even if scoring spanned multiple batches.
+            if tied {
+                deferred += 1;
+                continue;
             }
             // Reset before truncation, including subjects outside the top N.
             if let Some(slots) = &mut best {
@@ -381,23 +418,36 @@ mod engine {
                 }
             }
         }
-        Ok(rows)
+        Ok((rows, deferred))
     }
 
     pub(crate) fn run(a: Args, task: Task) -> Result<()> {
-        run_with_records(a, task, None)
+        match run_with_records(a, task, None, |_| None)? {
+            Outcome::Complete { .. } => Ok(()),
+            Outcome::Fallback(reason) => anyhow::bail!("{reason}"),
+        }
     }
 
     pub(super) fn run_with_records(
         a: Args,
         task: Task,
         records: Option<&[gpublast::fasta::FastaRecord]>,
-    ) -> Result<()> {
+        inspect: impl FnOnce(&CudaContext) -> Option<&'static str>,
+    ) -> Result<Outcome> {
         let start = Instant::now();
         a.io.check()?;
         ensure!(
             !matches!(a.io.outfmt, Format::PrimerblastOss),
             "primerblast-oss output is only available for blastn-short"
+        );
+        ensure!(
+            !a.defer_strand_ties
+                || (matches!(task, Task::Tblastx)
+                    && a.fast
+                    && a.io.max_target_seqs == 1
+                    && a.io.min_identity == 0.
+                    && a.io.min_coverage == 0.),
+            "--internal-defer-strand-ties is reserved for tblastx best-hit calibration"
         );
         let (name, query_dna, db_dna) = match task {
             Task::Blastp => ("blastp", false, false),
@@ -405,7 +455,7 @@ mod engine {
             Task::Tblastn => ("tblastn", false, true),
             Task::Tblastx => ("tblastx", true, true),
         };
-        let (q, s, ctx) = std::thread::scope(|pool| -> Result<_> {
+        let (q, s, context) = std::thread::scope(|pool| {
             let context = pool.spawn(|| -> Result<_> {
                 gpublast::cuda::check_runtime()?;
                 Ok(CudaContext::new(a.io.device)?)
@@ -417,17 +467,25 @@ mod engine {
                 },
                 || Catalog::read_subjects(&a.io.db, db_dna, a.subject_strand),
             );
-            let ctx = context
-                .join()
-                .ok()
-                .context("CUDA initialization failed")??;
-            Ok((q?, s?, ctx))
-        })?;
+            (q, s, context.join())
+        });
+        let ctx = match context
+            .ok()
+            .context("CUDA initialization thread panicked")?
+        {
+            Ok(ctx) => ctx,
+            Err(_) if records.is_some() => return Ok(Outcome::Fallback("cuda_unavailable")),
+            Err(e) => return Err(e),
+        };
+        if let Some(reason) = inspect(&ctx) {
+            return Ok(Outcome::Fallback(reason));
+        }
+        let (q, s) = (q?, s?);
         let read_seconds = start.elapsed().as_secs_f64();
         let mut gpu = Device::new(ctx, &q, &s, a.io.vram_mib, a.fast)?;
         let setup_seconds = start.elapsed().as_secs_f64();
-        let rows = search(&a, &mut gpu, &q, &s)?;
-        let report = serde_json::json!({
+        let (rows, deferred) = search(&a, &mut gpu, &q, &s)?;
+        let mut report = serde_json::json!({
             "task":name,"model":"blosum62-11-1-spouge","query_records":q.names.len(),
             "subject_records":s.names.len(),"query_frames":q.frames.len(),"subject_frames":s.frames.len(),
             "database_aa":s.aa,"query_bytes":q.encoded.len(),"subject_bytes":s.encoded.len(),
@@ -440,6 +498,55 @@ mod engine {
             "score_seconds":gpu.score_seconds,"trace_seconds":gpu.trace_seconds,
             "estimate_seconds":gpu.estimate_seconds, "min_score":a.io.min_score.unwrap_or(20),
         });
-        a.io.save(&rows, report, start)
+        if a.defer_strand_ties {
+            report["deferred_strand_ties"] = deferred.into();
+        }
+        a.io.save(&rows, report, start)?;
+        Ok(Outcome::Complete { deferred })
+    }
+
+    #[test]
+    fn only_opposite_strands_at_the_final_top_subject_and_score_defer() {
+        use super::sequence::Frame;
+        let subjects = Catalog {
+            names: vec!["Z".into(), "A".into()],
+            ..Catalog::default()
+        };
+        let frame = |record, frame: i8| Frame {
+            record,
+            frame,
+            len: 1,
+            offset: 3 * usize::from(frame < 0) + usize::from(frame.unsigned_abs()) - 1,
+        };
+        let entry = |id, score, q, s| Ranked {
+            hit: Candidate {
+                score,
+                pair: Pair {
+                    q: frame(0, q),
+                    s: frame(id, s),
+                },
+            },
+            estimate: None,
+        };
+        let mut winner = entry(0, 970, 3, -3);
+        let mut tied = false;
+        for (next, expected) in [
+            (entry(0, 970, 1, -2), false), // different frame, same strands
+            (entry(0, 969, -3, 3), false),
+            (entry(0, 970, -3, 3), true),
+            (entry(1, 970, -3, 3), false), // lexicographically better subject
+            (entry(0, 970, 3, -3), false),
+            (entry(1, 970, -3, -3), true),
+            (entry(1, 970, -2, 2), true),
+            (entry(1, 971, -3, 3), false), // better score on the same subject
+            (entry(1, 971, 3, 3), true),
+        ] {
+            winner.consider(next, &subjects, Some(&mut tied));
+            assert_eq!(tied, expected);
+        }
+        assert_eq!(winner.hit.pair.q.frame, 3);
+        let mut direct = entry(0, 970, -3, 3);
+        direct.consider(entry(0, 970, 3, -3), &subjects, None);
+        assert_eq!(direct.hit.pair.q.frame, 3);
     }
 }

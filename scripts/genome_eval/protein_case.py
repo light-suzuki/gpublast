@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 import random
+import shutil
 import statistics
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -33,6 +35,64 @@ def write(path, pairs):
     with path.open("x", newline="\n", encoding="ascii") as out:
         for name, seq in pairs:
             out.write(f">{name}\n{seq}\n")
+
+
+def build_subject_index(root, kind, dbtype):
+    # Some makeblastdb builds split even the working directory at spaces.
+    def build(directory):
+        with (root / f"subjects.{kind}").open("rb") as data:
+            subprocess.run(["makeblastdb", "-dbtype", dbtype, "-title", f"TAIR10 {kind}",
+                            "-in", "-", "-out", kind], stdin=data, cwd=directory,
+                           check=True, stdout=subprocess.DEVNULL)
+
+    if not any(c.isspace() for c in str(root.resolve())):
+        build(root)
+        return
+    with tempfile.TemporaryDirectory(prefix="gp-panel-") as folder:
+        if any(c.isspace() for c in folder):
+            raise ValueError("makeblastdb requires a whitespace-free TMPDIR or TEMP")
+        build(folder)
+        for path in Path(folder).glob(f"{kind}.*"):
+            with path.open("rb") as src, (root / path.name).open("xb") as out:
+                shutil.copyfileobj(src, out, length=1 << 20)
+
+
+def validation_panels(out, pep, cds, calibration):
+    """Draw three independent 160-query batches from the same TAIR10 release."""
+    used = {name.split(".")[0] for name, _, _ in calibration.values()}
+    seen = {peptide for _, peptide, _ in calibration.values()}
+    names = sorted(pep.keys() & cds.keys())
+    random.Random(30183).shuffle(names)
+    origins = {}
+    for batch in range(1, 4):
+        peptides, fragments = [], []
+        while len(peptides) < 160:
+            if not names:
+                raise ValueError("not enough distinct validation genes")
+            name = names.pop()
+            gene = name.split(".")[0]
+            protein, dna = pep[name], cds[name]
+            if (gene in used or not 184 <= len(protein) <= 1000 or "X" in protein
+                    or not set(dna) <= set("ACGT") or str(Seq(dna).translate()).rstrip("*") != protein):
+                continue
+            start = (len(protein) - 180) // 2
+            peptide = protein[start:start + 180]
+            if peptide in seen:
+                continue
+            seen.add(peptide)
+            used.add(gene)
+            i = len(peptides)
+            fragment = dna[3 * start - i % 3:3 * (start + 180)]
+            if i % 2:
+                fragment = str(Seq(fragment).reverse_complement())
+            key = f"validation_{batch}_{i:03}"
+            peptides.append((key, peptide))
+            fragments.append((key, fragment))
+            origins[key] = name
+        write(out / f"test-{batch}.pep", peptides)
+        write(out / f"test-{batch}.cds", fragments)
+    with (out / "validation.json").open("x", encoding="ascii", newline="\n") as log:
+        json.dump(origins, log, indent=2)
 
 
 def prepare(a):
@@ -66,13 +126,14 @@ def prepare(a):
         if i % 2:
             fragment = str(Seq(fragment).reverse_complement())
         truth[f"q{i:04d}"] = (name, qpep, fragment)
+    if a.validation_panels:
+        validation_panels(a.out, pep, cds, truth)
     for n in a.counts:
         for k, typ in [(1, "pep"), (2, "cds")]:
             write(a.out / f"query-{n}.{typ}", ((q, row[k]) for q, row in list(truth.items())[:n]))
     for typ, data, dbtype in [("pep", pep, "prot"), ("cds", cds, "nucl")]:
         write(a.out / f"subjects.{typ}", ((n, data[n]) for n in dbnames))
-        subprocess.run(["makeblastdb", "-dbtype", dbtype, "-in", f"subjects.{typ}", "-out", typ],
-                       cwd=a.out, check=True, stdout=subprocess.DEVNULL)
+        build_subject_index(a.out, typ, dbtype)
     meta = {"transcripts": len(dbnames), "query_to_source": {q: x[0] for q, x in truth.items()},
             "holdout": a.holdout, "residues": a.residues, "source": SHA, "counts": a.counts}
     (a.out / "panel.json").write_text(json.dumps(meta, indent=2))
@@ -179,6 +240,8 @@ def main():
     p.add_argument("--residues", type=int, default=180)
     p.add_argument("--holdout", action="store_true", help="exclude source transcripts")
     p.add_argument("--prepare-only", action="store_true")
+    p.add_argument("--validation-panels", action="store_true",
+                   help="also prepare three independent TAIR10 batches for route (use --counts 160)")
     p.add_argument("--indexed", action="store_true", help="prepare or verify the GPUBLAST protein databases")
     p.add_argument("--fast", action="store_true", help="test the optional CUDA protein prefilter")
     p.add_argument("--ungapped-cutoff", type=int, help="score threshold for --fast")
@@ -193,6 +256,8 @@ def main():
         p.error("use --ungapped-cutoff 1..4096 with --fast")
     if (not a.reuse_panel and a.data is None) or min(*a.counts, a.residues, a.threads, a.repeat) < 1:
         p.error("provide --data for new panels and positive sizes")
+    if a.validation_panels and (a.reuse_panel or max(a.counts) != 160 or a.residues != 180):
+        p.error("--validation-panels requires a new panel with a maximum count of 160 and 180 residues")
     if a.subjects < 0 or (a.subjects and a.subjects < max(a.counts)):
         p.error("subjects must cover the largest batch")
     if Path(a.prefix).name != a.prefix or a.prefix in ("", ".", ".."):
