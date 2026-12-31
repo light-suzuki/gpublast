@@ -11,8 +11,8 @@ mod primer_frontend;
 #[command(
     name = "seqroute",
     version,
-    about = "Pick a measured engine for this reference and query",
-    after_help = "Quick start\n  seqroute bench -r genome.fa -o ref\n  seqroute -d ref -q reads.fq.gz --explain\n  seqroute -d ref -q reads.fq.gz -o hits.tsv\n  seqroute blastn -d ref -q genes.fa --native -o ncbi.tsv\n\nOmit -o to see the plan. For search options run 'seqroute search --help'."
+    about = "Select CUDA GPUBLAST, BLAST+ or minimap2 for this query batch",
+    after_help = "Quick start\n  seqroute index -r genome.fa -o ref\n  seqroute -d ref -q reads.fq.gz --explain\n  seqroute -d ref -q reads.fq.gz -o hits.tsv\n  seqroute blastn -d ref -q genes.fa --native -o ncbi.tsv\n\nFor measured routes, start with 'seqroute bench --once -r genome.fa -o ref' instead.\nOmit -o to see the plan. For search options run 'seqroute search --help'."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -21,7 +21,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Action {
-    /// Build indexes and benchmark the available engines on this machine.
+    /// Build DNA indexes and estimate placement routes without trial searches.
+    Index(crate::bench::IndexArgs),
+    /// Build indexes and benchmark the engines. DNA defaults to 9 lengths from 90 bp to 10 kb.
     #[command(visible_alias = "setup")]
     Bench(crate::bench::Args),
     /// Check CUDA availability, memory and transfer speed.
@@ -56,7 +58,7 @@ enum Action {
 
 #[derive(Debug, clap::Args)]
 struct Request {
-    /// Index directory made by seqroute bench.
+    /// Directory made by seqroute index or seqroute bench.
     #[arg(
         short = 'd',
         long = "db",
@@ -88,6 +90,9 @@ struct Request {
     /// Worker count, which must match the saved benchmark for automatic runs.
     #[arg(short, long, value_parser = clap::value_parser!(u32).range(1..))]
     threads: Option<u32>,
+    /// Maximum estimated CUDA buffer budget, in MiB. Use an external engine if exceeded.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..), conflicts_with_all=["native", "blast_db", "preset"])]
+    vram_mib: Option<u32>,
     /// Override the path to blastn.
     #[arg(long, default_value = "blastn")]
     blastn: PathBuf,
@@ -194,6 +199,7 @@ impl Request {
             query: self.query,
             profile: None,
             threads: self.threads,
+            vram_mib: self.vram_mib,
             out: self.out,
             explain: self.explain,
             blastn: self.blastn,
@@ -219,6 +225,7 @@ pub(crate) fn run() -> Result<()> {
     let start = std::time::Instant::now();
     let cli = parse(std::env::args_os().skip(1)).unwrap_or_else(|e| e.exit());
     let (task, request) = match cli.command {
+        Action::Index(a) => return crate::bench::index(a),
         Action::Bench(a) => return crate::bench::run(a),
         Action::Doctor(a) => return crate::doctor::run(a),
         Action::Primers(a) => return a.run(start),
@@ -339,6 +346,11 @@ mod tests {
         assert!(cli("map -d abc -q a.fa --raw --native").is_err());
         assert!(cli("-d mobile -q q.fa -t 0").is_err());
         assert!(cli("bench -r g.fa -o measured").is_ok());
+        assert!(cli("index -r g.fa -o indexed").is_ok());
+        assert!(cli("index -r g.fa -o indexed --once").is_err());
+        assert!(cli("bench --hardware-only -r g.fa -o indexed").is_ok());
+        assert!(cli("-d db -q q.fa --vram-mib 8192").is_ok());
+        assert!(cli("-d db -q q.fa --vram-mib 0").is_err());
         assert!(cli("setup -r g.fa -o measured").is_ok());
         assert!(cli("doctor --bench").is_ok());
     }

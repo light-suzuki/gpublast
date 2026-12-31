@@ -8,7 +8,7 @@ use std::{
 
 #[derive(clap::Args, Debug)]
 pub(super) struct Args {
-    /// Reference FASTA. Genome calibration needs at least one contig longer than 100 kb.
+    /// Reference FASTA. Measured genome panels need a contig longer than 100 kb.
     #[arg(short, long)]
     reference: PathBuf,
     /// Calibrate top subject and strand only for this protein or translation task.
@@ -26,18 +26,53 @@ pub(super) struct Args {
     /// Time each engine and thread setting once per batch. Faster setup, less stable timings.
     #[arg(long)]
     once: bool,
-    /// Test 150 bp x 64 and 1 kb x 16 for genomes, or the largest protein panel (default).
+    /// Index DNA and estimate placement routes from hardware, without trial searches.
+    #[arg(long, conflicts_with_all = ["task", "quick", "full", "extended", "once"])]
+    hardware_only: bool,
+    /// Test only 150 bp x 64 and 1 kb x 16, or only the largest protein panel.
     #[arg(long, conflicts_with_all = ["full", "extended"])]
     quick: bool,
-    /// Test 12 genome batches or add a smaller protein panel when possible.
+    /// Test 12 genome batches or add a smaller protein panel (default for proteins).
     #[arg(long, conflicts_with = "extended")]
     full: bool,
-    /// Add 10 kb and intermediate genome batches, or halve protein panels down to 8 queries.
+    /// Test 23 genome batches up to 10 kb, or halve protein panels down to 8 queries.
     #[arg(long)]
     extended: bool,
     /// Path to Python 3.10+ if automatic discovery fails. Genome calibration needs 64-bit Python.
     #[arg(long)]
     python: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug)]
+pub(super) struct IndexArgs {
+    /// Uncompressed DNA reference FASTA.
+    #[arg(short, long)]
+    reference: PathBuf,
+    /// New reference directory.
+    #[arg(short, long)]
+    out: PathBuf,
+    /// Worker count. Defaults to half the available threads, up to 16.
+    #[arg(short, long, value_parser = clap::value_parser!(u32).range(1..))]
+    threads: Option<u32>,
+    /// Path to a 64-bit Python 3.10+ interpreter.
+    #[arg(long)]
+    python: Option<PathBuf>,
+}
+
+pub(super) fn index(args: IndexArgs) -> Result<()> {
+    run(Args {
+        reference: args.reference,
+        out: args.out,
+        threads: args.threads,
+        python: args.python,
+        hardware_only: true,
+        task: None,
+        query: None,
+        quick: false,
+        full: false,
+        extended: false,
+        once: false,
+    })
 }
 
 macro_rules! scripts {
@@ -48,6 +83,9 @@ macro_rules! scripts {
 
 const SOURCES: &[(&str, &[u8])] = scripts![
     "prepare_route.py",
+    "adaptive.py",
+    "adaptive_local.py",
+    "adaptive_mm2.py",
     "route_benchmark.py",
     "calibrate_route.py",
     "local_validation.py",
@@ -124,10 +162,14 @@ fn command_args(cmd: &mut Command, dir: &Path, binary: &Path, args: &Args) -> Re
     .arg(std::path::absolute(&args.out)?)
     .arg(if args.extended {
         "--extended"
-    } else if args.full {
+    } else if args.quick {
+        "--quick"
+    } else if args.hardware_only {
+        "--hardware-only"
+    } else if args.full || args.task.is_some() {
         "--full"
     } else {
-        "--quick"
+        "--adaptive"
     });
     if let (Some(task), Some(query)) = (args.task, &args.query) {
         cmd.arg("--task")
@@ -148,7 +190,7 @@ fn command_args(cmd: &mut Command, dir: &Path, binary: &Path, args: &Args) -> Re
 
 pub(super) fn run(args: Args) -> Result<()> {
     ensure!(
-        cfg!(feature = "cuda"),
+        cfg!(feature = "cuda") || args.hardware_only,
         "bench requires a CUDA build. Run {} doctor for details.",
         env!("CARGO_BIN_NAME")
     );
@@ -195,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn passes_paths_as_separate_arguments_and_defaults_to_quick() {
+    fn passes_paths_as_separate_arguments_and_defaults_to_adaptive() {
         let args = TestCli::parse_from(["bench", "-r", "test genome.fa", "-o", "new plants"]);
         let mut cmd = Command::new("python");
         command_args(
@@ -210,7 +252,7 @@ mod tests {
         assert_eq!(argv[2], "binary folder/gpublast");
         assert_eq!(argv[4], std::path::absolute("test genome.fa").unwrap());
         assert_eq!(argv[6], std::path::absolute("new plants").unwrap());
-        assert_eq!(argv[7], "--quick");
+        assert_eq!(argv[7], "--adaptive");
         assert!(!argv.iter().any(|v| *v == "--threads"));
         assert!(!argv.iter().any(|v| *v == "--once"));
     }
@@ -246,6 +288,7 @@ mod tests {
         command_args(&mut cmd, Path::new("scripts"), Path::new("gp"), &cli.args).unwrap();
         let argv: Vec<_> = cmd.get_args().collect();
         assert_eq!(argv[0], Path::new("scripts").join("calibrate_protein.py"));
+        assert_eq!(argv[7], "--full");
         assert_eq!(argv[9], "blastx");
         assert_eq!(argv[11], std::path::absolute("dna queries.fa").unwrap());
     }
@@ -253,6 +296,10 @@ mod tests {
     #[test]
     fn grid_and_threads_must_be_unambiguous() {
         for flags in [
+            ["--hardware-only", "--once"],
+            ["--hardware-only", "--full"],
+            ["--hardware-only", "--quick"],
+            ["--hardware-only", "--extended"],
             ["--quick", "--extended"],
             ["--full", "--extended"],
             ["--full", "--quick"],

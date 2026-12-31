@@ -235,11 +235,14 @@ def prepare(a):
     manifest = dict(reference_sha256=source, versions=versions, files=files, build_seconds=times,
                     grid=a.grid)
     (root / "bundle.json").write_text(json.dumps(manifest, indent=2))
+    if a.lengths:
+        from make_truth_queries import TruthSampler
+        sampler = TruthSampler(ref)
     for split, seed in TIMING_SPLITS.items():
         for length in a.lengths:
             size = (QUICK_LENGTHS if a.quick else EXTENDED_LENGTHS)[length]
             prefix = root / f"{split}-{length}"
-            fasta, labels = generate(ref, prefix, size, length, seed)
+            fasta, labels = sampler.generate(prefix, size, length, seed)
             fq = fasta.read_bytes().splitlines(keepends=True)
             gt = labels.read_bytes().splitlines(keepends=True)
             # Keep small batches in the timing set. Score the full held-out

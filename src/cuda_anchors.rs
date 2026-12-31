@@ -4,6 +4,7 @@ use super::{
     CudaFunction, CudaSlice, CudaStream, GpuScanner, LaunchConfig, PushKernelArg, QueryIndex, Seed,
 };
 use crate::{
+    memory::{anchor_workspace, ANCHOR_BLOCK as BLOCK, ANCHOR_TILE as TILE},
     search::{CudaExtensionLimit, Options},
     seed::CompactSeed,
 };
@@ -13,27 +14,23 @@ use std::sync::{
     Arc,
 };
 
-const TILE: usize = 1 << 20;
-const BLOCK: usize = 256;
-
 pub(crate) enum Input<'a> {
     Compact(&'a [(usize, Vec<CompactSeed>)]),
     Wide(&'a [Seed]),
 }
 
 pub(crate) fn workspace(index: &QueryIndex, subjects: usize, options: &Options) -> u64 {
-    // One active tile, even while DP consumes a previous batch. Include a
-    // separate copy of the queries and a partially filled block per strand.
-    let n = TILE.min(options.max_seeds).min(options.seed_batch);
-    let blocks = n.min(n.div_ceil(BLOCK) + index.oriented.len());
     let query = index
         .oriented
         .iter()
         .map(|o| o.bases.len() as u64)
-        .sum::<u64>();
-    query
-        .saturating_add((subjects as u64).saturating_mul(16))
-        .saturating_add(((n * 5 + blocks * 5) * 8 + 4) as u64)
+        .fold(0, u64::saturating_add);
+    anchor_workspace(
+        query,
+        index.oriented.len(),
+        subjects,
+        options.max_seeds.min(options.seed_batch),
+    )
 }
 
 #[derive(Default)]

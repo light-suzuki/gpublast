@@ -47,7 +47,28 @@ Lowering the cutoff helps weaker candidates, but cannot restore a pair
 with no eligible triplet. Omit `--fast` when sensitivity matters more
 than runtime.
 
-## Calibrate a one-best-subject report
+## Choose an engine for the best subject per query
+
+```sh
+seqroute bench --task blastx -r targets.faa -q representative.fna -o calibrated-x
+seqroute -d calibrated-x -q reads.fna --explain
+seqroute -d calibrated-x -q reads.fna -o best.tsv
+seqroute -d calibrated-x -q reads.fna --native -o blastx.tsv
+```
+
+The directory records the task. Omit `-o` to inspect the plan. With
+`-o`, SeqRoute runs the search and reports the engine that actually ran.
+The default report keeps the best subject per query whether CUDA or
+BLAST+ did the search.
+
+Use `--native` for the matching BLAST+ program's own settings, E-values
+and reported alignments in the twelve columns of `-outfmt 6`, without
+a header. This bypasses classification. For an existing BLAST+ database,
+specify the task and prefix, for example
+`seqroute blastx --blast-db PREFIX -q reads.fna -o blastx.tsv`.
+
+Existing scripts can use the equivalent calibration and best-hit commands
+through the bundled `gpublast` CLI.
 
 ```sh
 gpublast bench --task blastx -r targets.faa -q representative.fna -o calibrated-x
@@ -55,51 +76,83 @@ gpublast route --best-hit --task blastx --bundle calibrated-x -q reads.fna
 gpublast route --best-hit --task blastx --bundle calibrated-x -q reads.fna -o best.tsv
 ```
 
+### Choose the calibration grid
+
 Use the actual reference and at least 16 distinct representative queries.
 The benchmark writes queries, outputs, indexes and measurements in a new
 local directory. Keep that directory private for unpublished data. The
 [calibrator](../scripts/genome_eval/calibrate_protein.py) needs Python 3.10+,
 `makeblastdb`, the matching BLAST+ program and the CUDA executable. It
 tests up to three thread counts unless `-t` specifies one.
-Add `--once` to time each engine and each thread setting once per batch
-on any grid. With two splits and their union this takes six timed
-searches instead of eighteen, plus thread selection and any BLAST+
-rechecks. Use three timings when decisions are close.
 
-* The benchmark samples up to 512 nonredundant queries and balances lengths
-  between two independent splits. It measures each split and their union.
-  It tests the original panel separately when an odd count or duplicate
-  sequences would exclude the original count and there are at most 512
-  records. `--full` adds a smaller size when possible. `--extended` halves
-  sizes down to eight per split.
-* Native BLAST+ uses E-value 1e-5, SEG off, at most 50 subjects and one HSP
-  per subject. Composition-based statistics are disabled except for tblastx.
-  Sum statistics are disabled for translated searches. The GPU uses
-  `--fast --ungapped-cutoff 38 --min-score 1 -N 1 -e 1e-5`. Queries with
-  **no CUDA hit** go into one FASTA for a single BLAST+ check. With
-  `tblastx`, the same batch also includes queries whose top subject has
-  frame pairs tied for the highest raw score with different query or
-  subject strands. A higher scoring match or a different winning subject
-  supersedes earlier ties. Timing includes preparing and searching the batch.
-  Direct searches keep their existing frame selection and do not invoke BLAST+.
-* The default compares top results across three fresh runs. A single
-  run with `--once` cannot check repeatability. In both modes each
-  panel needs at least eight positives, identical top subject IDs, strand directions and
-  no-hit decisions, sufficient free VRAM and at least 5% time savings
-  against the native median. CUDA must find hits itself. A failed boundary
-  measurement rules out that count. See `bench-summary.json` for rejected
-  choices and `runs.jsonl` for individual timings and rescue queries.
-* Version 3 profiles bound the number of queries, individual lengths,
-  mean length (rounded outward to whole residues or bases) and total
-  length. The last limit is the largest measured total for this range.
-  Lengths refer to the input before translation. Earlier profiles use
-  BLAST+ until recalibration. CUDA uses the same in-memory query records
-  as the classifier and the check for missed hits.
-  GPU availability, device name, total and free memory are checked at
-  execution. Capacity failures in a routed GPU search can return the
-  **whole** query set to BLAST+. Direct CUDA searches report errors.
+The benchmark divides up to 512 distinct queries into two disjoint groups
+of equal size, balancing sequence lengths. At each size it measures each
+group separately and the two together.
 
-The output TSV contains a header and one row per query with a hit, in
+| Option | Group sizes |
+| --- | --- |
+| `--full` (default for all four tasks) | The largest group size and one smaller size when possible |
+| `--quick` | Only the largest group size |
+| `--extended` | Repeatedly halve the group size down to eight queries |
+
+With 64 distinct queries, the default tests 32, 32 and 64 queries, then
+16, 16 and 32. If odd counts or duplicates leave out the original batch
+size, the benchmark also measures the original file when it contains at
+most 512 records.
+
+By default each engine runs three times per batch. Add `--once` to time
+each engine and thread setting once. Each group size then takes six timed
+searches instead of eighteen, plus thread selection, any original-file
+measurement and BLAST+ rechecks. A single run cannot check repeatability.
+
+### How a batch qualifies for CUDA
+
+The BLAST+ comparison uses E-value 1e-5, SEG off, at most 50 subjects and
+one HSP per subject. Composition-based statistics are disabled except for
+`tblastx`. Sum statistics are disabled for translated searches. CUDA uses
+`--fast --ungapped-cutoff 38 --min-score 1 -N 1 -e 1e-5`.
+
+For each batch, SeqRoute sends queries with **no CUDA hit** to BLAST+
+together in one FASTA. For `tblastx`, that file also includes queries
+whose winning subject has top-scoring frame pairs tied across different
+query or subject strands. The measured CUDA time includes preparing and
+searching this file. Direct CUDA commands skip this recheck.
+
+Each group and the combined batch must have at least eight positive
+queries and at least one direct CUDA hit. After rechecks the top subjects,
+strand directions and hit status must agree with BLAST+. Repeated runs
+must also agree. The largest observed CUDA buffer requirement plus
+64 MiB must fit in free VRAM.
+
+* A count range qualifies when all three batches save at least 5% against
+  BLAST+ by median elapsed time.
+* If one size misses the 5% threshold, SeqRoute keeps just the measured
+  count that passed. Both groups must pass to qualify their size.
+  For example, if 64 queries save 20% but 32 queries save 3%, CUDA qualifies
+  for 64 queries. A batch of 48 uses BLAST+.
+* A failed measurement at a shared count rules out that count. The original
+  file, when measured separately, must pass its own speed test and all
+  accuracy and memory checks. It qualifies only its own count.
+
+The profile also bounds individual lengths, mean length rounded out to
+whole residues or bases, and total length, all before translation.
+`bench-summary.json` records rejected choices, including `range_rejection`
+when only one count qualifies. `runs.jsonl` records timings and rechecks.
+
+### Memory and results
+
+Use `seqroute doctor -d calibrated-x --vram-mib 4096` to check the
+largest calibrated CUDA requirement against current free memory and an
+optional 4096 MiB cap. To apply the cap to an automatic search, pass it
+again, for example
+`seqroute -d calibrated-x -q reads.fna --vram-mib 4096 -o best.tsv`.
+If the selected batch needs more, SeqRoute uses BLAST+ for the whole file
+and reports `vram_budget`. The cap applies to the estimate. Actual GPU
+availability, device identity and free memory are checked at execution.
+See [device checks](DEVICE_CHECKS.md) for the limits of these estimates.
+Direct CUDA commands report capacity errors.
+
+The best-hit TSV contains a header and one row per query with a hit, in
 query-ID order. Highest raw score wins, then lexicographically smallest
 subject ID among returned hits. The report gives the two IDs, raw score,
 query and subject endpoints, E-value and bit score. JSON records
@@ -107,10 +160,13 @@ query and subject endpoints, E-value and bit score. JSON records
 CUDA `tblastx` run, `deferred_strand_ties` and `cuda_misses` distinguish
 strand conflicts from queries without a CUDA hit. Their sum is
 `native_rechecks`. A recheck can return no hit.
-The new `tblastx` profile uses version 4. Recalibrate in a new directory
-when upgrading. Earlier profiles select native BLAST+.
 `native_recovered_rows` lists the 1-based **data** rows contributed by
 BLAST+ (exclude the header). Their scores and statistics come from BLAST+.
+
+Use a new calibration directory after an upgrade. The current profile
+version is 4 for `tblastx` and 3 for the other tasks. Earlier supported
+profiles and profiles from a different GPUBLAST version use BLAST+.
+
 A filtered-out subject can score better than a retained CUDA hit.
 The extra check cannot detect every such case, conflicts outside the
 candidate set, or all ties between different subjects. Accuracy on new
@@ -122,9 +178,10 @@ If the GPU connection changes, measure its speed once. From the same
 environment used to run the router, save a fresh report for this bundle.
 
 ```sh
-gpublast doctor --bench --json > calibrated-x/current-hardware.json
+seqroute doctor --bench --json > calibrated-x/current-hardware.json
 ```
 
+The equivalent `gpublast doctor --bench --json` command also works.
 The router accepts UTF-8 JSON and Windows PowerShell's UTF-16LE with
 a byte order mark. It compares the probe
 with the calibrated device and estimates the extra time to copy the

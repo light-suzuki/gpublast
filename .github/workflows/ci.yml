@@ -58,13 +58,13 @@ jobs:
       - run: cargo clippy --locked --features cuda --all-targets -- -D warnings
       - run: >-
           cargo test --locked --features cuda --bin gpublast --
-          route:: placements:: doctor::tests bench::tests protein::database::tests
+          route:: placements:: doctor:: bench::tests protein::database::tests
           protein::device::packed_tripeptides
           protein::sequence::tests::routed_catalog_matches_fasta_after_query_replacement
           mapping::input::tests
       - run: >-
           cargo test --locked --features cuda --lib --
-          evalue::tests seed::dictionary_tests primer::input_orientation_tests
+          memory:: evalue::tests seed::dictionary_tests primer::input_orientation_tests
           cuda::seed_directory_ranges_and_limits cuda::dp_trace_offsets_and_bounds
           cuda::anchors::tests cuda_wave_tests
       - run: python3 -m unittest discover -s scripts/genome_eval -p 'test_*.py'

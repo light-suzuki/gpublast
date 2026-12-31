@@ -1,11 +1,15 @@
-//! Opt-in routing for a measured reference bundle. Native search never delegates.
+//! Index-based or measured routing for a reference bundle. Native search never delegates.
 use crate::{fasta, output_parent, validate_outputs};
 use anyhow::{bail, ensure, Context, Result};
 use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[path = "adaptive.rs"]
+mod adaptive;
 #[path = "frontend.rs"]
 pub(crate) mod frontend;
+#[path = "map_recheck.rs"]
+mod map_recheck;
 #[path = "protein_route.rs"]
 mod protein_route;
 pub(crate) use protein_route::protein_memory;
@@ -65,6 +69,9 @@ pub(super) struct Args {
     profile: Option<PathBuf>,
     #[arg(short,long, value_parser = clap::value_parser!(u32).range(1..))]
     threads: Option<u32>,
+    /// Upper bound for estimated GPU buffers, in MiB.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..), conflicts_with_all=["native", "blast_db", "preset"])]
+    vram_mib: Option<u32>,
     /// Without this option only the JSON plan is printed. Never overwrites.
     #[arg(long, short)]
     out: Option<PathBuf>,
@@ -131,7 +138,7 @@ impl Bundle {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum Engine {
     Gp11,
@@ -199,13 +206,14 @@ struct Profile {
     gapped_flank: Option<usize>,
     #[serde(default)]
     exact_only: bool,
+    adaptive: Option<adaptive::Model>,
     decisions: Vec<Row>,
 }
 
 impl Profile {
     fn check(&self, reference: &str, threads: u32) -> Result<()> {
         ensure!(
-            matches!(self.version, 1 | 2)
+            matches!(self.version, 1..=3)
                 && self.reference_sha256 == reference
                 && threads == self.threads,
             "profile version, reference or thread count mismatch"
@@ -247,6 +255,9 @@ impl Profile {
             self.decisions.iter().filter(|row| {
                 row.length > 0
                     && row.count > 0
+                    && (self.version < 3
+                        || (row.min_length.is_some_and(|n| n > 0 && n <= min)
+                            && row.max_length.is_some_and(|n| n >= max)))
                     && min.abs_diff(row.length) <= row.length / 10
                     && max.abs_diff(row.length) <= row.length / 10
             })
@@ -371,26 +382,38 @@ fn classify(
     );
     *workers = a.threads.unwrap_or(profile.threads);
     profile.check(&bundle.reference_sha256, *workers)?;
-    if profile.version == 2 {
+    if profile.version >= 2 {
+        let valid_grid = if profile.version == 3 {
+            matches!(profile.grid.as_deref(), Some("hardware" | "adaptive"))
+                && if a.task == Task::Map {
+                    profile.adaptive.is_some()
+                        && !profile.exact_only
+                        && profile.decisions.is_empty()
+                } else {
+                    profile.adaptive.is_none() && !profile.decisions.is_empty()
+                }
+        } else {
+            matches!(
+                profile.grid.as_deref(),
+                Some("quick" | "full" | "extended") | None
+            ) && (profile.grid.as_deref() == Some("quick")) == profile.exact_only
+        };
         ensure!(
-            profile.grid == bundle.grid
-                && matches!(
-                    profile.grid.as_deref(),
-                    Some("quick" | "full" | "extended") | None
-                )
-                && (profile.grid.as_deref() == Some("quick")) == profile.exact_only,
+            profile.grid == bundle.grid && valid_grid,
             "benchmark grid or query bounds differ from calibration"
         );
         let reporting = std::env::var_os("BLAST_USAGE_REPORT");
         let current = reporting.as_ref().map(|v| v.to_string_lossy());
         ensure!(
-            reporting_matches(profile.blast_usage_report.as_deref(), current.as_deref()),
+            profile.grid.as_deref() == Some("hardware")
+             || reporting_matches(profile.blast_usage_report.as_deref(), current.as_deref()),
             "BLAST_USAGE_REPORT differs from calibration; restore the measured value or recalibrate"
         );
     }
     let mut calibration_versions = profile.versions.clone();
     calibration_versions[0].clone_from(&profile.gp_version);
     *plan = json!({"reference_sha256": bundle.reference_sha256,
+        "grid": profile.grid,
         "profile_version": profile.version, "index_versions": bundle.versions, "exact_only":profile.exact_only,
         "calibration_versions": calibration_versions, "gp_version": profile.gp_version});
     let fallback = if a.task == Task::Megablast {
@@ -411,7 +434,7 @@ fn classify(
         plan["reason"] = "constant".into();
         return Ok(Route::External(Some(fallback)));
     }
-    let longest = profile
+    let mut longest = profile
         .decisions
         .iter()
         .map(|r| {
@@ -424,7 +447,12 @@ fn classify(
         })
         .max()
         .unwrap_or(0);
-    let largest = profile.decisions.iter().map(|r| r.count).max().unwrap_or(0);
+    let mut largest = profile.decisions.iter().map(|r| r.count).max().unwrap_or(0);
+    let adaptive = profile.version == 3 && a.task == Task::Map;
+    if adaptive {
+        longest = adaptive::MAX_LENGTH;
+        largest = adaptive::MAX_COUNT;
+    }
     let records = if let Some(source) = fastq {
         crate::mapping::input::read_bounded(source, largest, longest)?
     } else {
@@ -441,22 +469,43 @@ fn classify(
     plan["queries"] = count.into();
     plan["min_length"] = min.into();
     plan["max_length"] = max.into();
-    let Some(row) = profile.nearest(count, min, max) else {
-        return Ok(profile.outside(plan));
+    let estimate;
+    let row = if adaptive {
+        estimate = adaptive::select(&profile, &records, plan)?;
+        &estimate
+    } else {
+        let Some(row) = profile.nearest(count, min, max) else {
+            return Ok(profile.outside(plan));
+        };
+        plan["reason"] = "calibrated".into();
+        row
     };
     let Some(engine) = row.engine else {
-        plan["reason"] = "no_validated_engine".into();
+        if !adaptive {
+            plan["reason"] = "no_validated_engine".into();
+        }
         return Ok(Route::External(None));
     };
     ensure!(
         allowed(a.task, engine),
         "profile engine does not serve this task"
     );
-    plan["reason"] = "calibrated".into();
+    if adaptive && a.unified && engine != Engine::Blastn {
+        plan["check_unplaced"] = true.into();
+    }
+    if engine.is_cuda() || plan["check_unplaced"] == true {
+        *queries = records;
+    }
     if !engine.is_cuda() {
         return Ok(Route::External(Some(engine)));
     }
-    plan["calibrated_engine"] = serde_json::to_value(engine)?;
+    let hardware_only = adaptive && profile.grid.as_deref() == Some("hardware");
+    let key = if adaptive {
+        "estimated_engine"
+    } else {
+        "calibrated_engine"
+    };
+    plan[key] = serde_json::to_value(engine)?;
     if profile.version == 1 {
         plan["reason"] = "legacy_gpu_recalibrate".into();
         return Ok(Route::External(None));
@@ -467,7 +516,7 @@ fn classify(
             Some(other) =>
                 !other.is_cuda()
                     && allowed(a.task, other)
-                    && row.advantage_ms.is_some_and(|ms| ms > 0.),
+                    && (row.advantage_ms.is_some_and(|ms| ms > 0.) || hardware_only),
             None => a.task == Task::Map && row.advantage_ms.is_none(),
         },
         "invalid measured external alternative or timing advantage; recalibrate"
@@ -488,19 +537,41 @@ fn classify(
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
             && profile.hardware["free_bytes"].as_u64().is_some_and(|free| {
-                free >= row.required_bytes
+                (adaptive || free >= row.required_bytes)
                     && free <= profile.hardware["total_bytes"].as_u64().unwrap_or(0)
             }),
         "invalid GPU memory measurement; recalibrate"
     );
     plan["required_bytes"] = row.required_bytes.into();
+    if over_budget(plan, a.vram_mib) {
+        plan["reason"] = "vram_budget".into();
+        return Ok(external);
+    }
+    if adaptive && profile.hardware["total_bytes"].as_u64().unwrap_or(0) < row.required_bytes {
+        plan["reason"] = "insufficient_vram".into();
+        return Ok(external);
+    }
+    // Free memory is a snapshot. A busy device at setup time may be idle now.
+    if adaptive {
+        plan["check_vram_before_load"] = json!(profile.hardware["free_bytes"]
+            .as_u64()
+            .is_none_or(|free| free < row.required_bytes));
+    }
     plan["calibrated_anchor_h2d_bytes"] = row.anchor_h2d_bytes.into();
     plan["gapped_flank"] = json!(profile.gapped_flank);
     for key in ["total_bytes", "h2d_gbps", "db_read_ms"] {
         plan[key] = profile.hardware[key].clone();
     }
     plan["gpu_name"] = profile.hardware["name"].clone();
-    if let Some(mut current) = hardware_refresh(root) {
+    let update = hardware_refresh(root);
+    if hardware_only {
+        if let Some(current) = update {
+            if let Some(reason) = index_refresh(plan, &current) {
+                plan["reason"] = reason.into();
+                return Ok(external);
+            }
+        }
+    } else if let Some(mut current) = update {
         if current["ready"] == true && current["device"] == 0 {
             // A doctor report measures transfer only. Keep the calibrated read time.
             let gpu = &current["gpu"];
@@ -543,11 +614,47 @@ fn classify(
         plan["reason"] = "cuda_not_compiled".into();
         return Ok(external);
     }
-    *queries = records;
     Ok(Route::Cuda {
         engine,
         fallback: alternative,
     })
+}
+
+// Index-only profiles have no throughput baseline. A newer snapshot can
+// flag memory pressure without requiring a transfer or disk benchmark.
+fn index_refresh(plan: &mut Value, current: &Value) -> Option<&'static str> {
+    let gpu = if current["ready"] == true && current["device"] == 0 {
+        &current["gpu"]
+    } else if current["status"] == "ok" {
+        current
+    } else {
+        return Some("hardware_probe_failed");
+    };
+    let (Some(free), Some(total), Some(_)) = (
+        gpu["free_bytes"].as_u64(),
+        gpu["total_bytes"].as_u64(),
+        gpu["name"].as_str(),
+    ) else {
+        return Some("hardware_probe_failed");
+    };
+    if free > total {
+        return Some("hardware_probe_failed");
+    }
+    if gpu["name"] != plan["gpu_name"] || gpu["total_bytes"] != plan["total_bytes"] {
+        return Some("gpu_changed");
+    }
+    plan["check_vram_before_load"] =
+        json!(free < plan["required_bytes"].as_u64().unwrap_or(u64::MAX));
+    None
+}
+
+fn over_budget(plan: &mut Value, mib: Option<u32>) -> bool {
+    if let Some(mib) = mib {
+        let cap = u64::from(mib) << 20;
+        plan["vram_limit_bytes"] = cap.into();
+        return plan["required_bytes"].as_u64().is_none_or(|v| v > cap);
+    }
+    false
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -612,6 +719,7 @@ fn try_cuda(
         word_size,
         max_seeds: 200_000_000,
         max_hits: 1_000_000,
+        vram_bytes: a.vram_mib.map(|n| u64::from(n) << 20),
         min_coverage: if a.task == Task::Map { 80.0 } else { 0.0 },
         ..Default::default()
     };
@@ -619,7 +727,10 @@ fn try_cuda(
         .num_threads(workers as usize)
         .build_global()?;
     let warm = search::warm_up(&options, None);
-    let database = db::load(&root.join("gp"))?;
+    let load = || db::load(&root.join("gp"));
+    let loaded = (plan["check_vram_before_load"] != true)
+        .then(load)
+        .transpose()?;
     // The compiler cache and primary context live in this process for both
     // admission and search. No second CUDA process is started just to probe it.
     let Some(ctx) = cuda::warm_up(0, None) else {
@@ -632,6 +743,10 @@ fn try_cuda(
     if let Some(reason) = device_fallback(plan, &name, free as u64, total as u64) {
         return Ok(Some(reason));
     }
+    let database = match loaded {
+        Some(db) => db,
+        None => load()?,
+    };
     let result = match search::run_warm(&database, queries, &options, &warm) {
         Ok(result) => result,
         Err(e) => {
@@ -642,6 +757,9 @@ fn try_cuda(
                 return Ok(Some(reason));
             }
             let message = e.to_string();
+            if message.starts_with("estimated CUDA buffers require ") {
+                return Ok(Some("vram_budget"));
+            }
             if message.starts_with("estimated CUDA allocation requires ") {
                 return Ok(Some("insufficient_vram"));
             }
@@ -663,10 +781,26 @@ fn try_cuda(
     if a.unified {
         let engine = plan["engine"].as_str().context("missing CUDA engine")?;
         let mut count = 0;
+        let mut checked = (0, 0);
         crate::write_new(out, |dest| {
             count = crate::placements::write_gpu(dest, &result, engine)?;
+            if plan["check_unplaced"] == true {
+                checked = map_recheck::run(
+                    a,
+                    root,
+                    workers,
+                    queries,
+                    result.hits.iter().map(|h| h.query_id.as_str()),
+                    dest,
+                )?;
+                count += checked.1;
+            }
             Ok(())
         })?;
+        if plan["check_unplaced"] == true {
+            plan["native_rechecks"] = checked.0.into();
+            plan["recheck_hits"] = checked.1.into();
+        }
         plan["hits"] = count.into();
     } else {
         crate::write_new(out, |dest| search::write_tsv(dest, &result))?;
@@ -847,7 +981,7 @@ fn run_from(a: Args, start: Instant) -> Result<()> {
             } else {
                 Command::new(preset)
             };
-            let db = a.blast_db.unwrap_or_else(|| root.join("nuc"));
+            let db = a.blast_db.clone().unwrap_or_else(|| root.join("nuc"));
             // The BLAST+ option itself is a list of (possibly quoted) prefixes.
             let db = if db.to_string_lossy().contains(char::is_whitespace) {
                 let mut quoted = std::ffi::OsString::from("\"");
@@ -873,6 +1007,9 @@ fn run_from(a: Args, start: Instant) -> Result<()> {
         }
     };
     plan["engine"] = name.clone();
+    if preset == "blastn" && plan["check_unplaced"] == true {
+        plan["check_unplaced"] = false.into();
+    }
     plan["format"] = (if a.unified { "hits-tsv" } else { format }).into();
     plan["provider"] = (if format == "paf" {
         "minimap2"
@@ -922,10 +1059,30 @@ fn run_from(a: Args, start: Instant) -> Result<()> {
         eprint!("{log}");
         if a.unified {
             let mut count = 0;
+            let mut checked = (0, 0);
             crate::write_new(out, |dest| {
-                count = crate::placements::write_external(dest, tmp.path(), preset)?;
+                if plan["check_unplaced"] == true {
+                    let mut found = std::collections::HashSet::new();
+                    count =
+                        crate::placements::write_tracking(dest, tmp.path(), preset, &mut found)?;
+                    checked = map_recheck::run(
+                        &a,
+                        root,
+                        workers,
+                        &queries,
+                        found.iter().map(String::as_str),
+                        dest,
+                    )?;
+                    count += checked.1;
+                } else {
+                    count = crate::placements::write_external(dest, tmp.path(), preset)?;
+                }
                 Ok(())
             })?;
+            if plan["check_unplaced"] == true {
+                plan["native_rechecks"] = checked.0.into();
+                plan["recheck_hits"] = checked.1.into();
+            }
             plan["hits"] = count.into();
         } else {
             tmp.persist_noclobber(out).map_err(|e| e.error)?;
@@ -977,6 +1134,7 @@ mod tests {
             query,
             profile: Some(root.join("fixture.json")),
             threads: None,
+            vram_mib: None,
             out: None,
             explain: false,
             blastn: "blastn".into(),
@@ -1009,6 +1167,189 @@ mod tests {
         )?;
         assert_eq!(threads, 4);
         Ok((route, plan))
+    }
+
+    fn adaptive_fixture() -> (tempfile::TempDir, Args, Value) {
+        let (dir, mut args, mut profile) = fixture();
+        let bundle_path = dir.path().join("bundle.json");
+        let mut bundle: Value = serde_json::from_slice(&fs::read(&bundle_path).unwrap()).unwrap();
+        bundle["grid"] = "adaptive".into();
+        for (key, size) in [("gp/sequences.2bit", 8), ("gp/ambiguity.bitset", 4)] {
+            let path = dir.path().join(key);
+            fs::write(&path, vec![0; size]).unwrap();
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            bundle["files"][key] = json!({"size":size,"sha256":"test",
+                "modified_ms":modified.duration_since(UNIX_EPOCH).unwrap().as_millis()});
+        }
+        fs::write(bundle_path, bundle.to_string()).unwrap();
+        profile["indexes"] = bundle["files"].clone();
+        args.unified = true;
+        profile["version"] = 3.into();
+        profile["grid"] = "adaptive".into();
+        profile["decisions"] = json!([]);
+        profile["hardware"]["free_bytes"] = json!(8u64 << 30);
+        profile["hardware"]["total_bytes"] = json!(12u64 << 30);
+        let trials = json!({
+            "blastn":{"ms":[300,290],"eligible":true},
+            "megablast":{"ms":[5,10],"eligible":false},
+            "sr":{"ms":[160,170],"eligible":true},
+            "map-ont":{"ms":[200,220],"eligible":true},
+            "gp11":{"ms":[115,110],"eligible":true,"required_bytes":1u64 << 30}
+        });
+        profile["adaptive"] = json!({
+            "reference_bases":32,"subjects":1,
+            "baseline_ms":{"blastn":20,"megablast":5,"sr":60,"map-ont":90,"gp11":120},
+            "minimap2":[
+                {"count":32,"bases":18400,"measured_ms":{"sr":390,"map-ont":500}},
+                {"count":32,"bases":18400,"measured_ms":{"sr":423,"map-ont":530}}
+            ],
+            "bands":[
+                {"length":150,"min_length":75,"max_length":199,"count":16,"trials":trials},
+                {"length":1000,"min_length":200,"max_length":12000,"count":16,"trials":trials}
+            ]
+        });
+        (dir, args, profile)
+    }
+
+    fn queries(path: &Path, lengths: &[usize]) {
+        let data = lengths
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!(">q{i}\n{}\n", "A".repeat(*n)))
+            .collect::<String>();
+        fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn estimates_use_all_bands_and_keep_failed_candidates_out() {
+        let (_dir, args, mut p) = adaptive_fixture();
+        let (route, small) = classify_fixture(&args, &p).unwrap();
+        assert_eq!(route, Route::External(Some(Engine::Blastn)));
+        assert!(small["estimated_ms"]["megablast"].is_null());
+        queries(&args.query, &[10_000]);
+        let (_, long) = classify_fixture(&args, &p).unwrap();
+        assert!(long["estimated_ms"]["blastn"].as_f64().unwrap() > 100.);
+        queries(&args.query, &[150; 16]);
+        let (_, exact) = classify_fixture(&args, &p).unwrap();
+        assert_eq!(exact["estimated_ms"]["gp11"], 112.5);
+        assert_eq!(exact["estimated_ms"]["blastn"], 295.);
+        let mut mixed = vec![145; 17];
+        mixed.push(1100);
+        queries(&args.query, &mixed);
+        p["adaptive"]["bands"][1]["trials"]["gp11"]["eligible"] = false.into();
+        let (route, mixed) = classify_fixture(&args, &p).unwrap();
+        assert_eq!(route, Route::External(Some(Engine::Sr)));
+        assert!(mixed["estimated_ms"]["gp11"].is_null());
+        assert_eq!(mixed["placement_bands"].as_array().unwrap().len(), 2);
+        assert_eq!(mixed["check_unplaced"], true);
+    }
+
+    #[test]
+    fn adaptive_cuda_needs_both_wins_and_the_current_buffer_budget() {
+        let (_dir, mut args, mut p) = adaptive_fixture();
+        queries(&args.query, &[150; 16]);
+        let (_, plan) = classify_fixture(&args, &p).unwrap();
+        assert_eq!(plan["estimated_engine"], "gp11");
+        assert!((44.0..46.0).contains(&plan["advantage_ms"].as_f64().unwrap()));
+        assert!(plan["required_bytes"].as_u64().unwrap() > 1u64 << 30);
+        args.vram_mib = Some(1024);
+        let (route, limited) = classify_fixture(&args, &p).unwrap();
+        assert_eq!(route, Route::External(Some(Engine::Sr)));
+        assert_eq!(limited["reason"], "vram_budget");
+        args.vram_mib = None;
+        p["adaptive"]["bands"][0]["trials"]["gp11"]["ms"] = json!([90, 171]);
+        assert_eq!(
+            classify_fixture(&args, &p).unwrap().0,
+            Route::External(Some(Engine::Sr))
+        );
+        p["adaptive"]["bands"][0]["trials"]["gp11"]["required_bytes"] = json!(9u64 << 30);
+        assert!(classify_fixture(&args, &p).is_err());
+    }
+
+    #[test]
+    fn minimap2_cost_uses_the_whole_file_across_a_panel_boundary() {
+        let (_dir, args, p) = adaptive_fixture();
+        let time = |lengths: &[usize]| {
+            queries(&args.query, lengths);
+            let (_, plan) = classify_fixture(&args, &p).unwrap();
+            assert_eq!(plan["estimate_scope"], "initial_search");
+            plan["estimated_ms"]["sr"].as_f64().unwrap()
+        };
+        let before = time(&[199; 32]);
+        let after = time(&[200; 32]);
+        assert!(after > before && after - before < 1.);
+        let mut both = vec![150; 16];
+        both.extend([1000; 16]);
+        assert_eq!(time(&both), (390. + 423.) / 2.);
+    }
+
+    #[test]
+    fn placement_model_rejects_gaps_invalid_sizes_and_old_grid_names() {
+        let (_dir, args, p) = adaptive_fixture();
+        for (path, value) in [
+            ("/adaptive/bands/0/max_length", json!(198)),
+            ("/adaptive/bands/1/min_length", json!(199)),
+            ("/adaptive/bands/1/count", json!(1)),
+            ("/adaptive/reference_bases", json!(33)),
+            ("/adaptive/baseline_ms/gp11", json!(0)),
+            ("/adaptive/minimap2/0/measured_ms/sr", json!(0)),
+            ("/adaptive/minimap2/1/count", json!(2)),
+            ("/adaptive/minimap2/1/bases", json!(150)),
+            ("/adaptive/bands/1/trials/blastn/ms/0", json!(-1)),
+            ("/grid", json!("quick")),
+            ("/version", json!(2)),
+        ] {
+            let mut bad = p.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(classify_fixture(&args, &bad).is_err(), "{path}");
+        }
+        for length in [74, 12_001] {
+            queries(&args.query, &[length]);
+            assert_eq!(
+                classify_fixture(&args, &p).unwrap().0,
+                Route::External(None)
+            );
+        }
+    }
+
+    #[test]
+    fn temporary_vram_pressure_is_rechecked_at_execution() {
+        let mut plan = json!({"gpu_name":"test", "total_bytes":100,"required_bytes":80});
+        let mut now = json!({"ready":true,"device":0,"gpu":{"name":"test","total_bytes":100,"free_bytes":20}});
+        assert_eq!(index_refresh(&mut plan, &now), None);
+        assert_eq!(plan["check_vram_before_load"], true);
+        assert_eq!(device_fallback(&plan, "test", 84, 100), None);
+        assert_eq!(
+            device_fallback(&plan, "test", 79, 100),
+            Some("insufficient_vram")
+        );
+        now["gpu"]["free_bytes"] = 80.into();
+        assert_eq!(index_refresh(&mut plan, &now), None);
+        assert_eq!(plan["check_vram_before_load"], false);
+        now["gpu"]["name"] = "other".into();
+        assert_eq!(index_refresh(&mut plan, &now), Some("gpu_changed"));
+        assert_eq!(
+            index_refresh(&mut plan, &Value::Null),
+            Some("hardware_probe_failed")
+        );
+    }
+
+    #[test]
+    fn hardware_estimates_are_explicit_and_never_need_calibration_timings() {
+        let (dir, args, mut p) = adaptive_fixture();
+        let path = dir.path().join("bundle.json");
+        let mut b: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        b["grid"] = "hardware".into();
+        fs::write(path, b.to_string()).unwrap();
+        p["grid"] = "hardware".into();
+        assert!(classify_fixture(&args, &p).is_err());
+        p["adaptive"] = json!({"reference_bases":32,"subjects":1});
+        queries(&args.query, &[1234; 17]);
+        let (route, plan) = classify_fixture(&args, &p).unwrap();
+        assert_eq!(route, Route::External(Some(Engine::MapOnt)));
+        assert_eq!(plan["reason"], "hardware_estimate");
+        assert!(plan["estimated_ms"].is_null());
+        assert!(plan["gpu_buffer_bound_bytes"].is_u64());
     }
 
     #[test]
@@ -1390,6 +1731,7 @@ mod tests {
             blast_usage_report: None,
             gapped_flank: None,
             exact_only: false,
+            adaptive: None,
             task: "map".into(),
             versions: vec![],
             indexes: BTreeMap::new(),

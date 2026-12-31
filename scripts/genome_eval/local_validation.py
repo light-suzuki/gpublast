@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 
 from calibrate_route import coverage, eligible, measured_choice
+from make_truth_queries import TruthSampler
 from origin_metrics import panel_counts, score
 from route_benchmark import (EXTENDED_LENGTHS, QUICK_LENGTHS, arguments, cuda_budget,
                              cuda_report, digest, generate, run_search)
@@ -14,10 +15,17 @@ from route_benchmark import (EXTENDED_LENGTHS, QUICK_LENGTHS, arguments, cuda_bu
 SEEDS = (3101, 4337, 5519, 6733, 7877)
 
 
-def verification_inputs(reference, folder, profile, length, seed, *, noisy=False):
-    positives = (QUICK_LENGTHS if profile["exact_only"] else EXTENDED_LENGTHS)[length]
+def verification_inputs(reference, folder, profile, length, seed, *, noisy=False, sampler=None):
+    if "local_positives" in profile:
+        positives = profile["local_positives"][str(length)]
+    else:
+        positives = (QUICK_LENGTHS if profile["exact_only"] else EXTENDED_LENGTHS)[length]
     count = positives + max(4, positives // 10)
-    query, truth = generate(reference, folder / f"{length}-{seed}", positives, length, seed, noisy=noisy)
+    prefix = folder / f"{length}-{seed}"
+    if sampler is None:
+        query, truth = generate(reference, prefix, positives, length, seed, noisy=noisy)
+    else:
+        query, truth = sampler.generate(prefix, positives, length, seed, noisy=noisy)
     if panel_counts(query, truth, length, count) != (positives, count - positives):
         raise ValueError("unexpected verification panel composition")
     inputs = dict(length=length, seed=seed, generator_seed=seed + length, noisy=noisy,
@@ -31,12 +39,18 @@ def check_inputs(query, truth, inputs):
 
 
 def check_panel(reference, folder, settings, profile, length, seed, gpu):
+    query, truth, inputs = verification_inputs(reference, folder, profile, length, seed,
+                                              sampler=settings.sampler)
+    return check_pair(folder, settings, profile, query, truth, inputs, gpu, SEEDS.index(seed) % 2)
+
+
+def check_pair(folder, settings, profile, query, truth, inputs, gpu, reverse):
+    """Compare the local CUDA search with its matching external BLAST+ task."""
     task = profile["task"]
-    query, truth, inputs = verification_inputs(reference, folder, profile, length, seed)
     paths, metrics, elapsed, hashes = {}, {}, {}, {}
     limit = None
     engines = [task, gpu]
-    if SEEDS.index(seed) % 2:
+    if reverse:
         engines.reverse()
     for engine in engines:
         fmt, cmd = arguments(settings, engine, query)
@@ -46,6 +60,8 @@ def check_panel(reference, folder, settings, profile, length, seed, gpu):
             before = time.perf_counter_ns()
             stderr, reason = run_search(cmd, fmt, out)
             elapsed[engine] = (time.perf_counter_ns() - before) / 1e6
+        if elapsed[engine] <= 0:
+            raise ValueError("invalid local search timing")
         hashes[engine] = digest(dest)
         if reason:
             limit = reason
@@ -64,6 +80,8 @@ def check_panel(reference, folder, settings, profile, length, seed, gpu):
         return dict(record, reason="truncated")
     required = cuda_budget(stats, inputs["count"], settings.threads, metrics[gpu]["rows"])
     record["required_bytes"] = required
+    if "anchor_h2d_bytes" in stats:
+        record["anchor_h2d_bytes"] = stats["anchor_h2d_bytes"]
     if required > profile["hardware"]["free_bytes"]:
         return dict(record, reason="insufficient_vram")
     metrics[gpu].update(coverage(paths[task], paths[gpu]))
@@ -86,7 +104,8 @@ def verify_local(reference, bundle, binary, blastn, profile, report):
     if digest(reference) != profile["reference_sha256"]:
         raise ValueError("reference changed before local verification")
     settings = SimpleNamespace(binary=binary, blastn=blastn, threads=profile["threads"],
-                               bundle=bundle, purpose="local")
+                               bundle=bundle, purpose="local",
+                               sampler=TruthSampler(reference) if "local_positives" in profile else None)
     folder = bundle / "checks-local" / task
     folder.mkdir(parents=True)
     trials = 0

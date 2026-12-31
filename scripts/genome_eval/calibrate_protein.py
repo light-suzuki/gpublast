@@ -375,11 +375,10 @@ def measure(a, tool, subjects, profile, log, label, panel):
 
 
 def decide(cases, panel, max_count, free, *, exact_count=False):
-    minimum = len(panel) if exact_count else len(panel) // 2
+    minimum = max_count if exact_count else len(panel) // 2
     required = max(row["peak_buffer_bytes"] for row in cases) + (64 << 20)
     reasons = []
     for row in cases:
-        times = row["median_ms"]
         if row["stable_top_hits"] is False:
             reasons.append(row["query"] + ": unstable best hits")
         if min(row["native_positives"], row["cuda_positives"]) < 8:
@@ -388,15 +387,27 @@ def decide(cases, panel, max_count, free, *, exact_count=False):
             reasons.append(row["query"] + ": no direct CUDA hits")
         if row["mismatches"]:
             reasons.append(row["query"] + ": different best hit, strand, or hit status")
-        if times["cuda"] > .95 * times["native"]:
-            reasons.append(row["query"] + ": less than 5% time saving")
     if required > free:
         reasons.append("insufficient free VRAM")
+    # All panels gate accuracy and memory. Only the measured count can earn
+    # an exception when a different batch size misses the speed threshold.
+    bounds = [r for r in cases if r["count"] == max_count] if exact_count else cases
+    speed_failures = [r["query"] + ": less than 5% time saving" for r in bounds
+                      if r["median_ms"]["native"] <= 0
+                      or r["median_ms"]["cuda"] > .95 * r["median_ms"]["native"]]
+    if not exact_count and not reasons and speed_failures:
+        for n in (len(panel), minimum):
+            if n > max_count:
+                continue  # The preceding range owns the shared count.
+            exact, report = decide(cases, panel, n, free, exact_count=True)
+            if exact["engine"] == "cuda":
+                report["range_rejection"] = dict(min_count=minimum, max_count=max_count,
+                                                 reasons=speed_failures)
+                return exact, report
+    reasons.extend(speed_failures)
     fast = not reasons
     lengths = [len(seq) for _, seq in panel]
-    # Independent panels still gate the original count, but only its own lengths apply.
-    bounds = cases[-1:] if exact_count else cases
-    gap = min(r["median_ms"]["native"] - r["median_ms"]["cuda"] for r in cases)
+    gap = min(r["median_ms"]["native"] - r["median_ms"]["cuda"] for r in bounds)
     decision = dict(min_count=minimum, max_count=max_count, min_length=min(lengths), max_length=max(lengths),
                     min_mean_length=min(r["total_length"] // r["count"] for r in bounds),
                     max_mean_length=max((r["total_length"] + r["count"] - 1) // r["count"] for r in bounds),
@@ -412,14 +423,21 @@ def check_boundary(upper, lower, combined, free):
     # A failed measurement takes precedence at that count.
     larger = upper["decision"]
     n = len(combined)
-    if n < larger["min_count"] or larger["engine"] != "cuda":
+    if larger["engine"] != "cuda" or not larger["min_count"] <= n <= larger["max_count"]:
         return
     case = lower["cases"][-1]
     check, detail = decide([case], combined, n, free, exact_count=True)
     upper["boundary_check"] = dict(query=case["query"], reasons=detail["reasons"])
     if check["engine"] == "native":
-        larger["min_count"] = n + 1
-        lower["decision"]["max_count"] = n
+        if larger["max_count"] == n:
+            larger.update(engine="native", required_bytes=0, advantage_ms=0.0)
+            upper["reasons"].extend(detail["reasons"])
+        else:
+            larger["min_count"] = n + 1
+            # An exact CUDA decision for the smaller halves cannot cover
+            # this failed boundary or any of the unmeasured counts below it.
+            if lower["decision"]["engine"] == "native":
+                lower["decision"]["max_count"] = n
     else:
         larger["min_mean_length"] = min(larger["min_mean_length"], check["min_mean_length"])
         larger["max_mean_length"] = max(larger["max_mean_length"], check["max_mean_length"])

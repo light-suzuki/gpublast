@@ -16,6 +16,10 @@ fn reason(code: &str) -> &str {
         "native_preset" => "The requested minimap2 preset is in use.",
         "constant" => "The benchmark selected BLAST+ for all tested inputs.",
         "calibrated" => "The input matches a measured range for this reference.",
+        "adaptive" => "Timings were estimated from two independent panels. The engine passed the placement checks for every length group in this batch.",
+        "hardware_estimate" => "This is a hardware estimate. No trial searches or accuracy checks were run.",
+        "vram_budget" => "The estimated GPU buffers exceed the specified VRAM budget.",
+        "unverified_length" => "This batch contains lengths outside the supported range.",
         "outside_calibration" => "The query lengths or count fall outside the measured ranges.",
         "no_validated_engine" => "No alternative passed the accuracy checks for this input.",
         "gpu_settings_recalibrate" | "legacy_gpu_recalibrate" => {
@@ -28,6 +32,7 @@ fn reason(code: &str) -> &str {
         "cuda_unavailable" => "CUDA was unavailable at execution time.",
         "insufficient_vram" => "The GPU did not have enough free memory.",
         "seed_limit" => "The number of candidate seeds exceeded the CUDA limit.",
+        "seed_estimate" => "Even the uniform DNA estimate exceeds the CUDA seed limit.",
         "pair_limit" => "A sequence pair exceeded the CUDA alignment limit.",
         "cuda_extension_limit" => "An alignment exceeded the CUDA extension limit.",
         "incomplete_gpu_output" => "The GPU result was incomplete and was discarded.",
@@ -57,7 +62,43 @@ fn summary(p: &Value) -> String {
             write!(s, "  |  Length  {lo}-{hi} {unit}").unwrap();
         }
     }
-    write!(s, "\n{}", reason(field("reason"))).unwrap();
+    if p["grid"] == "hardware" && p["reason"] == "constant" {
+        s.push_str("\nLocal searches use BLAST+ until you run a benchmark.");
+    } else {
+        write!(s, "\n{}", reason(field("reason"))).unwrap();
+    }
+    if p["grid"] == "hardware" && field("reason") != "hardware_estimate" {
+        s.push_str("\nIndex-only setup. No trial searches or accuracy checks were run.");
+    }
+    if let Some(values) = p["estimated_ms"].as_object() {
+        s.push_str("\nMean estimated search time (before any recheck)");
+        for (name, ms) in values {
+            if let Some(v) = ms.as_f64() {
+                write!(s, "  {name} {v:.1} ms").unwrap();
+            }
+        }
+        if values.keys().any(|key| key.starts_with("gp")) {
+            s.push_str("\nCUDA must fit the memory and seed limits and beat each eligible external method on both panels.");
+        }
+    }
+    if let Some(excluded) = p["seed_exclusions"].as_object() {
+        for engine in excluded.keys() {
+            write!(
+                s,
+                "\nExcluded {engine} because the estimated seed count exceeds the limit."
+            )
+            .unwrap();
+        }
+    }
+    if let Some(limit) = p["vram_limit_bytes"].as_u64() {
+        write!(s, "\nGPU buffer budget  {} MiB", limit >> 20).unwrap();
+    }
+    if let Some(bytes) = p["required_bytes"].as_u64().filter(|_| {
+        provider.starts_with("GPUBLAST")
+            || matches!(field("reason"), "vram_budget" | "insufficient_vram")
+    }) {
+        write!(s, "\nEstimated GPU memory  {} MiB", bytes.div_ceil(1 << 20)).unwrap();
+    }
     if let Some(batches) = p["measured_batches"].as_array() {
         for b in batches {
             write!(
@@ -68,31 +109,27 @@ fn summary(p: &Value) -> String {
             .unwrap();
         }
     }
-    if provider.starts_with("GPUBLAST") {
-        if let Some(bytes) = p["required_bytes"].as_u64() {
-            write!(s, "\nEstimated GPU memory  {} MiB", bytes.div_ceil(1 << 20)).unwrap();
+    let count = p["native_rechecks"].as_u64().unwrap_or_default();
+    if count > 0 {
+        write!(s, "\nQueries rechecked with BLAST+  {count}").unwrap();
+    }
+    if !ran && p["check_unplaced"] == true {
+        s.push_str("\nBLAST+ will recheck unplaced queries in one batch.");
+    }
+    if provider.starts_with("GPUBLAST") && !ran {
+        s.push_str("\nGPU availability and free memory will be checked when the search starts.");
+        if let Some(other) = p["fallback_engine"].as_str() {
+            let tool = if matches!(other, "sr" | "map-ont") {
+                "minimap2"
+            } else {
+                "BLAST+"
+            };
+            write!(s, "\nAutomatic fallback  {tool} ({other})").unwrap();
+        } else if task == "map" {
+            s.push_str("\nAutomatic fallback  BLAST+ (blastn)");
         }
-        let count = p["native_rechecks"].as_u64().unwrap_or_default();
-        if count > 0 {
-            write!(s, "\nQueries rechecked with BLAST+  {count}").unwrap();
-        }
-        if !ran {
-            s.push_str(
-                "\nGPU availability and free memory will be checked when the search starts.",
-            );
-            if let Some(other) = p["fallback_engine"].as_str() {
-                let tool = if matches!(other, "sr" | "map-ont") {
-                    "minimap2"
-                } else {
-                    "BLAST+"
-                };
-                write!(s, "\nAutomatic fallback  {tool} ({other})").unwrap();
-            } else if task == "map" {
-                s.push_str("\nAutomatic fallback  BLAST+ (blastn)");
-            }
-            if p["check_cuda_misses"] == true {
-                s.push_str("\nBLAST+ will recheck queries with no CUDA hit.");
-            }
+        if p["check_cuda_misses"] == true {
+            s.push_str("\nBLAST+ will recheck queries with no CUDA hit.");
         }
     }
     write!(
@@ -162,6 +199,23 @@ mod tests {
         p["reason"] = "outside_calibration".into();
         p["measured_batches"] = json!([{"count":64, "min_length":147, "max_length":153}]);
         assert!(summary(&p).contains("64 x 147-153 nt"));
+    }
+
+    #[test]
+    fn explain_estimated_means_and_index_only_local_searches() {
+        let mut p =
+            json!({"grid":"hardware","reason":"constant","task":"blastn","engine":"blastn"});
+        let text = summary(&p);
+        assert!(text.contains("until you run a benchmark"));
+        assert!(!text.contains("benchmark selected"));
+        p["grid"] = "adaptive".into();
+        p["reason"] = "adaptive".into();
+        p["estimated_ms"] = json!({"gp11":72.3,"gp15":80.1,"blastn":85.});
+        p["seed_exclusions"] = json!({"gp11":210_000_000});
+        let text = summary(&p);
+        for phrase in ["before any recheck", "both panels", "Excluded gp11"] {
+            assert!(text.contains(phrase));
+        }
     }
 
     #[test]

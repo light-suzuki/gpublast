@@ -319,20 +319,62 @@ class ProteinCalibration(unittest.TestCase):
                 for marker in ("bench-summary.json", "protein-profile.json"):
                     self.assertFalse((self.args.bundle / marker).exists())
 
-    def test_combined_and_split_must_each_save_at_least_five_percent(self):
+    def test_slow_combined_certifies_only_the_two_fast_halves(self):
         self.times["test-8.facuda"] = 95
         self.assertEqual(self.simulate()[0]["engine"], "cuda")
         self.args.bundle = self.root / "slower"
         self.times["combined-16.facuda"] = 96
         row, = self.simulate()
+        self.assertEqual((row["min_count"], row["max_count"], row["engine"], row["advantage_ms"]),
+                         (8, 8, "cuda", 5))
+        self.assertEqual((row["min_mean_length"], row["max_mean_length"], row["max_total_length"]),
+                         (19, 20, 160))
+        report, = self.summary["evaluations"]
+        self.assertEqual(report["reasons"], [])
+        self.assertIn("combined-16", report["range_rejection"]["reasons"][0])
+        self.args.bundle = self.root / "one-slow-half"
+        self.times["test-8.facuda"] = 96
+        row, = self.simulate()
         self.assertEqual((row["engine"], row["advantage_ms"], row["required_bytes"]), ("native", 0, 0))
-        self.assertIn("combined-16", self.summary["evaluations"][0]["reasons"][0])
+
+    def test_slow_half_allows_only_measured_combined_count_for_each_task(self):
+        self.args.once = True
+        self.times["train-8.facuda"] = 110
+        self.times["combined-16.facuda"] = 95
+        self.doctor["gpu"]["free_bytes"] += 10
+
+        def change(name, stats, _):
+            if name.startswith("train-8-"):
+                stats["peak_buffer_bytes"] += 10
+        self.change = change
+        for task in cp.TASKS:
+            with self.subTest(task=task):
+                self.args.task = task
+                self.args.bundle = self.root / task
+                row, = self.simulate()
+                self.assertEqual((row["min_count"], row["max_count"], row["engine"]), (16, 16, "cuda"))
+                self.assertEqual((row["advantage_ms"], row["required_bytes"]), (5, (64 << 20) + 110))
+                self.assertEqual(row["max_total_length"], 312)
+                self.assertEqual(self.summary["search_trials"], 6)
+                report, = self.summary["evaluations"]
+                self.assertEqual(report["minimum_saving_ms"], 5)
+                self.assertIn("train-8", report["range_rejection"]["reasons"][0])
+
+    def test_exact_combined_does_not_borrow_length_limits_from_slow_halves(self):
+        self.args.task = "blastx"
+        self.args.query.write_text(fasta(16).rstrip() + "GGGGGGGGGGGGGGGG\n")
+        self.times["test-8.facuda"] = 100
+        row, = self.simulate()
+        self.assertEqual((row["min_count"], row["max_count"], row["engine"]), (16, 16, "cuda"))
+        self.assertEqual((row["min_mean_length"], row["max_mean_length"], row["max_total_length"]),
+                         (20, 21, 328))
 
     def test_one_trial_over_vram_budget_blocks_cuda(self):
         def increase(name, stats, _):
             if name == "test-8-cuda-2.tsv":
                 stats["peak_buffer_bytes"] += 1
         self.change = increase
+        self.times["test-8.facuda"] = 101
         self.assertEqual(self.simulate()[0]["engine"], "native")
         self.assertIn("insufficient free VRAM", self.summary["evaluations"][0]["reasons"])
 
@@ -476,6 +518,7 @@ class ProteinCalibration(unittest.TestCase):
             if name == "train-8-cuda-1.tsv":
                 rows[0] = rows[0].replace("ref.1", "ref-2")
         self.change = change
+        self.times["train-8.facuda"] = 101
         self.assertEqual(self.simulate()[0]["engine"], "native")
         self.assertIn("unstable", self.summary["evaluations"][0]["reasons"][0])
 
@@ -522,7 +565,7 @@ class ProteinCalibration(unittest.TestCase):
         self.times["combined-16.facuda"] = 100
         rejected = self.simulate()
         self.assertEqual([(r["min_count"], r["max_count"], r["engine"]) for r in rejected],
-                         [(17, 32, "cuda"), (8, 16, "native")])
+                         [(17, 32, "cuda"), (8, 8, "cuda")])
         self.assertEqual(rejected[0]["max_mean_length"], 28)
         self.args.bundle = self.root / "qualified-boundary"
         self.times["combined-16.facuda"] = 94
@@ -535,6 +578,44 @@ class ProteinCalibration(unittest.TestCase):
         self.args.query.write_text(fasta(52))
         upper, _ = self.simulate()
         self.assertEqual((upper["min_mean_length"], upper["max_mean_length"]), (36, 38))
+
+    def test_boundary_failure_revokes_exact_halves_instead_of_extending_the_smaller_row(self):
+        self.args.query.write_text(fasta(32))
+        self.args.grid = "full"
+        self.times["combined-32.facuda"] = 100
+        self.times["combined-16.facuda"] = 96
+        upper, lower = self.simulate()
+        self.assertEqual((upper["min_count"], upper["max_count"], upper["engine"]), (16, 16, "native"))
+        self.assertEqual((upper["advantage_ms"], upper["required_bytes"]), (0, 0))
+        self.assertEqual((lower["min_count"], lower["max_count"], lower["engine"]), (8, 8, "cuda"))
+        self.assertIn("combined-16", self.summary["evaluations"][0]["reasons"][0])
+
+    def test_floor_of_eight_does_not_apply_sixteen_query_timings_to_twelve(self):
+        self.args.query.write_text(fasta(24))
+        self.args.grid = "full"
+        self.times["combined-24.facuda"] = 100
+        self.times["combined-16.facuda"] = 100
+        upper, lower = self.simulate()
+        self.assertEqual((upper["min_count"], upper["max_count"], upper["engine"]), (12, 12, "cuda"))
+        self.assertEqual((lower["min_count"], lower["max_count"], lower["engine"]), (8, 8, "cuda"))
+        self.assertNotIn("boundary_check", self.summary["evaluations"][0])
+
+    def test_shared_combined_cannot_override_slow_or_disagreeing_larger_split(self):
+        self.args.query.write_text(fasta(32))
+        self.args.grid = "full"
+        self.times["test-16.facuda"] = 101
+        upper, lower = self.simulate()
+        self.assertEqual((upper["min_count"], upper["max_count"], upper["engine"]), (32, 32, "cuda"))
+        self.assertEqual((lower["min_count"], lower["max_count"], lower["engine"]), (8, 15, "cuda"))
+        self.args.bundle = self.root / "wrong-strand"
+
+        def change(name, _, rows):
+            if name.startswith("test-16-"):
+                rows[0] = rows[0].replace("\t1\t9\t1\t9\t", "\t9\t1\t1\t9\t")
+        self.change = change
+        upper, lower = self.simulate()
+        self.assertEqual(upper["engine"], "native")
+        self.assertEqual(lower["max_count"], 15)
 
     def test_bad_inputs_and_ambiguous_ids_stop_before_build(self):
         for query in [fasta(15), fasta(16) + ">q1\nAAAG\n",
@@ -597,11 +678,22 @@ class ProteinCalibration(unittest.TestCase):
                          [19, 17, 16])
         self.assertEqual(sum(name.startswith("original-19-") for name in self.calls), 6)
 
-    def test_original_input_never_rescues_a_failed_independent_split(self):
+    def test_original_count_uses_its_own_speed_but_requires_independent_accuracy(self):
         self.args.query.write_text(fasta(17))
         self.times["test-8.facuda"] = 101
+        self.times["original-17.facuda"] = 94
+        rows = self.simulate()
+        self.assertEqual([(r["min_count"], r["max_count"], r["engine"], r["advantage_ms"]) for r in rows],
+                         [(16, 16, "cuda", 20), (17, 17, "cuda", 6)])
+        self.args.bundle = self.root / "wrong-subject"
+
+        def change(name, _, rows):
+            if name.startswith("test-8-"):
+                rows[0] = rows[0].replace("ref.1", "ref-2")
+        self.change = change
         self.assertEqual([r["engine"] for r in self.simulate()], ["native", "native"])
         self.args.bundle = self.root / "unqualified-original"
+        self.change = None
         del self.times["test-8.facuda"]
         self.times["original-17.facuda"] = 101
         self.assertEqual([r["engine"] for r in self.simulate()], ["cuda", "native"])

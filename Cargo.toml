@@ -1,10 +1,10 @@
 [package]
 name = "gpublast"
-version = "0.10.0-alpha.2"
+version = "1.0.0"
 default-run = "seqroute"
 edition = "2021"
 rust-version = "1.88"
-description = "SeqRoute selects CUDA GPUBLAST, BLAST+ or minimap2 using local benchmarks"
+description = "SeqRoute selects CUDA GPUBLAST, BLAST+ or minimap2 for each query batch"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/light-suzuki/seqroute"
