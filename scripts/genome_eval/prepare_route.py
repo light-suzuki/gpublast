@@ -55,10 +55,12 @@ def preflight(a):
             raise ValueError(f"{name} did not report its version")
         versions[name] = result.decode("utf-8", "replace").splitlines()[0]
     doctor = json.loads(subprocess.check_output([a.binary, "doctor", "--json"], timeout=60))
-    if doctor.get("ready") is not True or doctor.get("cuda_compiled") is not True:
+    if (a.grid not in ("adaptive", "hardware")
+            and (doctor.get("ready") is not True or doctor.get("cuda_compiled") is not True)):
         raise ValueError(f"CUDA unavailable. Run the doctor subcommand. {doctor.get('error', '')}")
+    gpu = doctor.get("gpu", {}).get("name", "CUDA unavailable")
     print(f"Python {sys.version.split()[0]}, GPUBLAST {doctor['version']}, "
-          f"{doctor['gpu']['name']}, BLAST_USAGE_REPORT={reporting}", file=sys.stderr)
+          f"{gpu}, BLAST_USAGE_REPORT={reporting}", file=sys.stderr)
     print(", ".join(f"{name}: {value}" for name, value in versions.items()), file=sys.stderr)
     return tools, versions, doctor
 
@@ -74,7 +76,7 @@ def choose_threads(a, tools):
     candidates = thread_candidates(available)
     if len(candidates) == 1:
         return dict(method="single_cpu", selected=1)
-    size = batch_sizes(1000, quick=a.grid == "quick")[-1]
+    size = batch_sizes(1000, quick=a.grid in ("quick", "adaptive"))[-1]
     query = a.bundle / f"train-1000-{size}.fa"
     probe = argparse.Namespace(bundle=a.bundle, purpose="map", **tools)
     times = {n: {"blastn": [], "sr": []} for n in candidates}
@@ -134,6 +136,9 @@ def write_json(path, value):
 
 def prepare(a):
     tools, versions, doctor = preflight(a)
+    if a.grid in ("adaptive", "hardware"):
+        from adaptive import build
+        return build(a, tools, versions, doctor, choose_threads, write_json, timing_repeats(a))
     repeats = timing_repeats(a)
     python = [sys.executable, "-B", "-E", "-s", "-S", "-X", "utf8"]
     command = [*python, HERE / "route_benchmark.py", "--bundle", a.bundle, "--binary", a.binary]
@@ -206,6 +211,10 @@ def main():
     parser.add_argument("--available-threads", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--bundle", type=Path, required=True, help="new directory")
     grid = parser.add_mutually_exclusive_group()
+    grid.add_argument("--hardware-only", dest="grid", action="store_const", const="hardware",
+                      help="build DNA indexes without timing or quality trials")
+    grid.add_argument("--adaptive", dest="grid", action="store_const", const="adaptive",
+                      help="measure DNA placement by length and estimate times for new batches")
     for name, help_text in [("quick", "150 bp x 64 and 1 kb x 16"),
                             ("full", "standard grid (default for the standalone Python script)"),
                             ("extended", "include extra 32/64-query batches and a 10 kb panel")]:

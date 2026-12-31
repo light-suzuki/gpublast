@@ -21,7 +21,8 @@ with tempfile.TemporaryDirectory() as directory:
     source = Path(directory) / "sample.fa"
     source.write_text(">test\n" + "ACGT" * 15 + "\n", encoding="ascii")
     db = Path(directory) / "test.db"
-    command = ["cargo", "run", "--quiet", "--locked", "--release", "--features", "cuda", "--"]
+    command = ["cargo", "run", "--quiet", "--locked", "--release", "--features", "cuda",
+               "--bin", "gpublast", "--"]
     subprocess.run([*command, "db", "build", "-i", source, "-o", db], check=True, timeout=180)
     args = [*command, "search", "--db", db, "-q", source, "--mode", "gapped",
             "--backend", "auto", "--threads", "2"]

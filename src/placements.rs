@@ -1,6 +1,7 @@
 //! Placement coordinates are one-based and inclusive. Score units stay engine-specific.
 use anyhow::{bail, ensure, Context, Result};
 use std::{
+    collections::HashSet,
     fmt::Display,
     fs::File,
     io::{BufRead, BufReader, Write},
@@ -178,6 +179,42 @@ pub(crate) fn write_external<W: Write + ?Sized>(
     path: &Path,
     engine: &str,
 ) -> Result<u64> {
+    write_external_rows(dest, path, engine, true, |_| Ok(()))
+}
+
+pub(crate) fn write_tracking<W: Write + ?Sized>(
+    dest: &mut W,
+    path: &Path,
+    engine: &str,
+    found: &mut HashSet<String>,
+) -> Result<u64> {
+    write_external_rows(dest, path, engine, true, |id| {
+        if !found.contains(id) {
+            found.insert(id.to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// Append to an existing unified placement stream without a second header.
+pub(crate) fn append_blastn<W: Write + ?Sized>(
+    dest: &mut W,
+    path: &Path,
+    requested: &HashSet<&str>,
+) -> Result<u64> {
+    write_external_rows(dest, path, "blastn", false, |id| {
+        ensure!(requested.contains(id), "unexpected BLAST recheck query ID");
+        Ok(())
+    })
+}
+
+fn write_external_rows<W: Write + ?Sized>(
+    dest: &mut W,
+    path: &Path,
+    engine: &str,
+    header: bool,
+    mut visit: impl FnMut(&str) -> Result<()>,
+) -> Result<u64> {
     let is_paf = match engine {
         "sr" | "map-ont" => true,
         "blastn" | "blastn-short" | "megablast" => false,
@@ -186,7 +223,9 @@ pub(crate) fn write_external<W: Write + ?Sized>(
     let mut input = BufReader::new(File::open(path)?);
     let mut line = String::new();
     let mut rows = 0;
-    dest.write_all(HEADER)?;
+    if header {
+        dest.write_all(HEADER)?;
+    }
     loop {
         line.clear();
         if input.read_line(&mut line)? == 0 {
@@ -200,7 +239,10 @@ pub(crate) fn write_external<W: Write + ?Sized>(
             text
         };
         external(text, is_paf)
-            .and_then(|row| row.write(dest, engine))
+            .and_then(|row| {
+                visit(row.query)?;
+                row.write(dest, engine)
+            })
             .with_context(|| format!("{}:{rows}: invalid {engine} placement", path.display()))?;
     }
 }
@@ -230,6 +272,33 @@ mod tests {
                          q\tchr2\t2\t10\t11\t19\t-\t52.2\tbitscore\tblastn\n"
         );
         assert_eq!(convert("", "megablast").unwrap(), (0, String::new()));
+    }
+
+    #[test]
+    fn tracking_preserves_hits_and_recheck_appends_one_header_only() -> Result<()> {
+        let mut original = tempfile::NamedTempFile::new()?;
+        let paf = "q1\t40\t2\t32\t-\tchr1\t100\t0\t30\t29\t30\t60\tAS:i:48\n";
+        original.write_all(paf.repeat(2).as_bytes())?;
+        let mut found = HashSet::new();
+        let mut buf = Vec::new();
+        let count = write_tracking(&mut buf, original.path(), "sr", &mut found)?;
+        assert_eq!(count, 2);
+        assert_eq!(found, HashSet::from(["q1".to_owned()]));
+        let mut usual = Vec::new();
+        write_external(&mut usual, original.path(), "sr")?;
+        assert_eq!(buf, usual);
+
+        let mut extra = tempfile::NamedTempFile::new()?;
+        let wanted = HashSet::from(["q2", "q3"]);
+        assert_eq!(append_blastn(&mut buf, extra.path(), &wanted)?, 0);
+        assert_eq!(buf, usual);
+        let blast = "q2\tchr2\t100\t9\t0\t0\t2\t10\t19\t11\t1e-5\t52.2\n";
+        extra.write_all(blast.repeat(2).as_bytes())?;
+        assert_eq!(append_blastn(&mut buf, extra.path(), &wanted)?, 2);
+        let rows = "q2\tchr2\t2\t10\t11\t19\t-\t52.2\tbitscore\tblastn\n";
+        usual.extend_from_slice(rows.repeat(2).as_bytes());
+        assert_eq!(buf, usual);
+        Ok(())
     }
 
     #[test]

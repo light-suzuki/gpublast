@@ -5,7 +5,7 @@ also show `gpublast route` for existing scripts. Both entry points run
 the same router in process.
 
 ```sh
-seqroute bench -r genome.fa -o plants
+seqroute bench --once -r genome.fa -o plants
 seqroute -d plants -q reads.fq.gz -o positions.tsv
 seqroute blastn -d plants -q genes.fa -o local.tsv
 seqroute blastn -d plants --native -q genes.fa -o ncbi.tsv
@@ -21,9 +21,14 @@ SeqRoute normally produces ten tab-separated columns for DNA.
 | `score`, `score_type` | GPUBLAST raw score (`raw`), BLAST+ bit score (`bitscore`) or minimap2 alignment score (`AS`) |
 | `engine` | `gp11`, `gp15`, `gp28`, `blastn`, `blastn-short`, `megablast`, `sr` or `map-ont` |
 
-The order and number of rows follow the selected engine. Scores from
-different engines need separate interpretation. `--raw` keeps its original
-format. `--native` selects BLAST+ and writes the original 12 columns,
+For version 3 placement, SeqRoute appends a single BLAST+ blastn pass
+over queries with no reported placement if the first pass used another
+engine. It uses the same 80% query coverage filter as the blastn placement
+baseline. Read the last column for each row's source, and check
+`native_rechecks` and `recheck_hits` for query and row counts. A wrong
+location that already produced a hit cannot be corrected this way.
+Different engines use different score scales. Explicit minimap2 presets
+and `--raw` skip this step. `--raw` keeps the original format. `--native` selects BLAST+ and writes the original 12 columns,
 including E-values. In a [protein directory](PROTEIN.md), `seqroute -d DIR
 -q FILE -o OUT` selects the benchmarked task and produces the best-subject
 table. Append `--native` to return all BLAST+ rows for that task.
@@ -40,38 +45,102 @@ to include startup and final shutdown.
 
 ### First run on a new PC
 
+Use 64-bit Python 3.10 or later, [BLAST+](https://ftp.ncbi.nlm.nih.gov/blast/executables/blast+/)
+(`blastn`, `makeblastdb`) and [minimap2](https://github.com/lh3/minimap2/releases/tag/v2.31) on PATH.
+The setup scripts use the Python standard library and are embedded in the
+executable. Select an interpreter with `--python "/path/to/python3"`.
+Use an uncompressed genomic FASTA. For measured placement, include a contig
+longer than 100,000 bases with enough unambiguous sequence to sample.
+
 ```sh
-gpublast doctor
-gpublast bench -r genome.fa -o plants
-gpublast route --bundle plants -q reads.fa
-gpublast route --bundle plants -q reads.fa -o placements.tsv
-gpublast route --bundle plants -q reads.fq.gz -o placements.txt
-gpublast route --bundle plants -x sr -q reads.fq.gz -o short.paf
-gpublast route --bundle plants -x map-ont -q long.fa -o long.paf
+seqroute doctor
+seqroute index -r genome.fa -o estimated
+seqroute -d estimated -q reads.fa --explain
+seqroute bench --once -r genome.fa -o plants
+seqroute -d plants -q reads.fa --explain
+seqroute -d plants -q reads.fa -o positions.tsv
 ```
 
-Use a CUDA build and an uncompressed genomic FASTA with at least one contig longer than 100,000 bases and enough sequence without ambiguous bases. Install 64-bit Python 3.10+, [BLAST+](https://ftp.ncbi.nlm.nih.gov/blast/executables/blast+/) (`blastn`, `makeblastdb`) and [minimap2](https://github.com/lh3/minimap2/releases/tag/v2.31) on PATH. The benchmark uses only Python's standard library. If needed, select a Python executable with `--python "/path/to/python3"`. The calibration scripts are embedded in the executable. They run from a temporary directory and work from any current directory.
+Pick one setup per directory. `index` (also `bench --hardware-only`)
+creates the indexes and an estimate for placement. It uses reference
+size, available CPU threads, query lengths and counts, free GPU memory and
+available device attributes. It performs no trial searches, accuracy tests
+or transfer benchmarks. Its local searches use BLAST+. The default
+`bench` creates a measured profile for the same set of tasks. Both can
+use external engines alone if CUDA is unavailable. GPU search needs an
+NVIDIA driver compatible with the embedded PTX or a source build with
+CUDA and NVRTC. The legacy grids require CUDA during setup.
 
-`bench` checks the tools and reads `doctor --json` before building indexes. It needs a working NVIDIA driver and either embedded PTX or a compatible NVRTC installation. For a source checkout, build with `cargo build --locked --release --features cuda`. Use an unused output directory and allow space for the indexes, sampled queries and search tables. The selected directory should stay on the drive you want to measure.
+### Measured placement and local searches
 
-The default `--quick` run tests two batches on each of two independent panels. The 150-base panel contains 59 known origins and 5 negative controls. The 1,000-base panel contains 12 known origins and 4 negative controls. Every measured search starts a fresh process, performs one search and exits. No database stays resident in a search server. The OS file cache can still affect read times.
+Each measured search starts a new process and reads the index. The operating
+system may cache files. By default the benchmark times each candidate three
+times per timing panel. `--once` runs each timing once. It keeps the same
+accuracy checks but cannot assess repeatability. Read `timing_repeats` in
+`bench-summary.json` for the chosen setting.
 
-| Quick setup with all candidates available | Mapping searches | Local searches | Total |
-| --- | ---: | ---: | ---: |
-| `seqroute bench --once -r genome.fa -o ref` | 28 | 16 | 44 |
-| `seqroute bench -r genome.fa -o ref` | 84 | 48 | 132 |
+| Placement panel (bases) | Lengths used for estimates | Known origins + random controls | CUDA word lengths |
+| ---: | ---: | ---: | --- |
+| 90 | 75–119 | 30 + 4 | 11, 15 |
+| 150 | 120–199 | 59 + 5 | 11, 15 |
+| 250 | 200–349 | 32 + 4 | 11, 15 |
+| 500 | 350–699 | 24 + 4 | 15, 28 |
+| 1,000 | 700–1,399 | 12 + 4 | 15, 28 |
+| 2,000 | 1,400–2,499 | 12 + 4 | 28 |
+| 3,000 | 2,500–3,999 | 10 + 4 | 28 |
+| 5,000 | 4,000–7,499 | 10 + 4 | 28 |
+| 10,000 | 7,500–12,000 | 10 + 4 | 28 |
 
-Thread comparisons and additional accuracy checks count separately. With `--once`, each engine and thread setting runs once per timing batch on any grid. The same accuracy panels and thresholds apply. A single trial cannot measure repeatability, and background load may affect close decisions. Use the default three timings for a more stable result. Check `timing_repeats` in `bench-summary.json` to see which mode ran.
+For each length the two independent timing panels include substitutions,
+indels, both strands and negative controls. The 90, 150 and 250 base panels
+have a third, noisier check with 10% substitution probability and three
+indel events per positive. A method must qualify in every applicable
+panel and in every band represented in the file.
 
-A known CUDA capacity failure retires the candidate. The report records `capacity_rejected` with a reason for each affected batch (seed count, seeds on one strand, a CUDA extension limit, insufficient VRAM or a truncated output). A failed full accuracy panel rules out that candidate for the entire length. Other valid engines remain eligible. Unrecognized errors, inconsistent data and timeouts stop calibration. The time limit per search in the genome comparison is 7,200 seconds for BLAST+ and 600 seconds for the other tools.
+SeqRoute times a single 150-base query to account for startup and index
+loading. It estimates BLAST+ and CUDA time from additional bases in each
+band. For each minimap2 preset it times a combined run for each split,
+scores placements separately by length, and gives equal weight to the
+fraction of additional queries and the fraction of additional bases.
+The measured group medians and per-panel estimates are in
+`map-validation.json`. The combined times are measured, the per-length
+minimap2 times are estimates. `estimated_ms` and `advantage_ms` describe
+the initial search. The optional blastn recheck can add time.
+
+The quickest eligible external method by mean estimated time is the
+alternative. CUDA must beat every eligible external method on both timing
+panels. A CUDA method is excluded when a band exceeds 16 times the panel's
+nominal total bases or even a uniform random DNA model predicts more than
+200 million seeds. The actual execution still checks limits and free VRAM.
+Use `--vram-mib N` to cap the estimated GPU buffers for automatic searches.
+The placement classifier accepts up to 4,096 queries of 75–12,000 bases
+each. Outside those limits, or when no method qualifies across all bands,
+the placement default is blastn. Select `-x sr` or `-x map-ont` for larger
+independent read sets when that preset suits the task.
+
+Local searches have their own timings and accuracy gates. The starting
+panels are 150 and 1,000 bases. Further lengths enter local testing when
+the corresponding CUDA word qualifies for placement and beats the
+requested BLAST+ task on both timing panels. Only the separate local
+comparison and extra checks below can qualify CUDA. If a single-query
+test also passes on both splits, intermediate counts can use CUDA within
+the length ranges observed at both endpoints. Otherwise the full measured
+count and its observed length range are required.
+
+A known CUDA capacity failure retires the candidate. The validation report records the reason for each affected batch (seed count, seeds on one strand, a CUDA extension limit, insufficient VRAM or a truncated output). A failed full accuracy panel rules out that candidate for the entire length. Other valid engines remain eligible. Unrecognized errors, inconsistent data and timeouts stop calibration. The time limit per search in the genome comparison is 7,200 seconds for BLAST+ and 600 seconds for the other tools.
 
 By default, the benchmark also compares one thread, half the logical CPUs available to GPUBLAST (rounded up), and all available logical CPUs. Duplicate counts are removed. Each candidate runs BLAST+ blastn and minimap2 sr three times on the 1 kb training batch, or once with `--once`. The smallest sum of the two median times wins, with ties going to fewer threads. The selected count applies to all calibration searches and subsequent routed queries. This samples two external engines on one workload. To use a fixed count and skip the comparison, add `-t 8`.
 
-Quick profiles apply only to a measured query count with all lengths between the minimum and maximum actually seen for that count. Small insertions and deletions can shift a sampled length by a few bases. A different batch uses BLAST+ by default. Use the larger grids below for a wider range of workloads.
-
 ### Read the result and retry safely
 
-On success, `bench-summary.json` gives the selected engines and per-task decision times. Each tested batch gets three fresh plan-only calls on validation queries. `planning_us` measures the router's internal planning time in microseconds. `process_ms` includes program launch, planning and exit, in milliseconds. Neither measurement runs a search. `thread-calibration.json` contains the requested thread count or the raw thread trials. The `timings-map` and `timings-local` folders hold the actual search trials. Each task also has a `*-validation.json` report.
+On success, `bench-summary.json` names the selected engines and gives per-task
+decision times. The adaptive benchmark checks a plan for each full test
+batch. The older grids check each plan three times. `planning_us` measures
+internal planning in microseconds. `process_ms` includes program launch,
+planning and exit in milliseconds. Neither includes a search.
+`thread-calibration.json` contains the chosen thread count and any thread
+trials. See each `*-validation.json` for the accuracy checks and timings.
+Index-only setup records zero timing repeats and no verification trials.
 
 The three profiles (`profile.json`, `blastn.json`, `megablast.json`) are checked before publication. The summary appears last. If a run stops before the summary appears, treat the directory as incomplete. Check the error, `build.log` and any timing logs, then rerun with a new `-o` name. The command never resumes or overwrites an earlier run.
 
@@ -120,14 +189,15 @@ default JSON format remains available to callers that omit this flag.
 
 The input does not reveal whether a DNA query should be translated. Request a translated task explicitly. For blastx or blastp supply a protein database with `--blast-db`. For tblastn and tblastx use a nucleotide database. Supplying `--blast-db` or `--native` bypasses classification for named BLAST+ tasks. Use that path for BLAST E-values, HSPs, bit scores or pipelines that require outfmt 6. GPUBLAST has independent scoring and thresholds. PAF target intervals start at zero and exclude their end. The other two tables use one-based inclusive coordinates.
 
-### Larger calibration grids
+### Legacy calibration grids
 
 ```sh
+gpublast bench -r genome.fa -o plants-quick --quick --once
 gpublast bench -r genome.fa -o plants-full --full
 gpublast bench -r genome.fa -o plants-extended -t 8 --extended
 ```
 
-The standalone script keeps its original full-grid default. To reproduce the CLI default with the script, add `--quick`.
+Quick setup measures only the 150-base batch of 64 and the 1,000-base batch of 16. It requires the exact measured count and observed length range. The standalone script keeps its original full-grid default. To reproduce the current CLI default with the script, add `--adaptive`.
 
 ```sh
 python3 scripts/genome_eval/prepare_route.py --binary /path/to/gpublast \
@@ -147,11 +217,16 @@ The 10 kb sample is small. Check it against your data before relying on a decisi
 
 Recalibrate after changing computer, program versions, reference or thread count. The CLI checks the reference and index manifest against the profile and checks index sizes and modification times. The benchmark verifies the executable versions and index hashes before timing. Per-query classification skips rehashing files and launching external version probes. Use `--profile` for a different calibration of the same bundle.
 
-Use the same BLAST+ environment for calibration and subsequent searches. To opt out of [NCBI usage reporting](https://www.ncbi.nlm.nih.gov/sites/books/NBK569851/) for the current shell, set `$env:BLAST_USAGE_REPORT='false'` in PowerShell or `export BLAST_USAGE_REPORT=false` in bash before both steps. Version 2 profiles record `BLAST_USAGE_REPORT` and distinguish an unset variable from an explicit value. Calibration, classification and timing checks reject a mismatch. Native BLAST+ commands inherit the current environment.
+Use the same BLAST+ environment for calibration and subsequent searches. To opt out of [NCBI usage reporting](https://www.ncbi.nlm.nih.gov/sites/books/NBK569851/) for the current shell, set `$env:BLAST_USAGE_REPORT='false'` in PowerShell or `export BLAST_USAGE_REPORT=false` in bash before both steps. Version 2 and 3 profiles record `BLAST_USAGE_REPORT` and distinguish an unset variable from an explicit value. Calibration, classification and timing checks reject a mismatch. Native BLAST+ commands inherit the current environment.
 
 ### Genome profile versions and migration
 
 The JSON plan separates `index_versions` (versions at database construction) from `calibration_versions` (versions used for timing). The first entry in each is the GPUBLAST version. The profile retains `versions` for index compatibility and stores the measured binary version in `gp_version`.
+
+Version 3 identifies adaptive or index-only setup. A version 2 directory
+keeps its earlier grid and coverage rules. Run `seqroute bench` in a new
+directory to measure the nine placement panels or `seqroute index` to
+skip timing. Existing directories are never upgraded in place.
 
 Version 1 profiles still support external decisions. A version 1 GPU decision runs the default BLAST+ task with reason `legacy_gpu_recalibrate`. Re-run `gpublast bench` in a fresh directory to restore CUDA selection. Old timing logs lack the settings required for version 2. A changed GPUBLAST version or gapped flank triggers `gpu_settings_recalibrate` and selects the external alternative.
 
@@ -161,7 +236,7 @@ For manual calibration keep the generated FASTA and truth panels, the original o
 
 Calibration prints the GPU model, free and total VRAM, PCIe generation and lane count when available, measured host-to-device throughput and estimated VRAM requirements. The memory lower bounds use the packed reference, ambiguity bits, scan scratch space and the default gapped traceback allocation. Allow extra memory for the query, driver, context and optional masks.
 
-The hardware snapshot records the driver, a pageable host-to-device copy test and reads of the local database. The operating system may cache these reads. They are not a raw SSD benchmark. The elapsed search times already include opening the database, CUDA initialization, copying the packed database, searching and writing the result. A single invocation starts a fresh process. Keeping the database resident in a session changes the cost.
+On a measured CUDA setup the hardware snapshot records the driver, a pageable host-to-device copy test and reads of the local database. The operating system may cache these reads. They are not a raw SSD benchmark. The elapsed search times already include opening the database, CUDA initialization, copying the packed database, searching and writing the result. A single invocation starts a fresh process. Keeping the database resident in a session changes the cost.
 
 Before executing a CUDA decision the router checks the GPU model, total VRAM and current free VRAM in the same process that runs the search. The actual search also checks the allocation plan for the input. A plan printed without `-o` does not reserve or probe the device. If an optional `current-hardware.json` is empty or unreadable, the router selects an external command and reports `hardware_probe_failed`. The original calibration must still be valid.
 
@@ -174,7 +249,15 @@ for the device, or a missing or disabled JIT compiler, `route` records
 kernel execution errors still stop the search. Explicit CUDA calls also
 report errors directly.
 
-If storage or the GPU link changes, refresh the measurements before a new batch of jobs. Move any earlier `current-hardware.json` aside first.
+Free VRAM can change between setup and execution. A low reading during
+indexing triggers another check before loading the GPUBLAST reference.
+Otherwise the router overlaps CUDA startup and database loading, then
+checks free VRAM before the search. A temporary shortage during indexing
+does not permanently rule out CUDA. Index-only profiles can read a new
+device snapshot from `seqroute doctor --json` in `current-hardware.json`.
+They have no timing baseline for a transfer penalty.
+
+For a measured profile, if storage or the GPU link changes, refresh the measurements before a new batch of jobs. Move any earlier `current-hardware.json` aside first.
 
 ```sh
 python3 scripts/genome_eval/hardware.py --bundle plants --output plants/current-hardware.json
@@ -196,14 +279,17 @@ A plan's `calibrated_anchor_h2d_bytes` is the measured amount used in the estima
 - For local search the baseline is the requested BLAST+ task, without the map coverage filter. A GPU candidate must also recover all BLAST+ hits of at least 100 bits and at least 95% of hits overall on each full panel, using the repository's subject50 rule. Each hit must overlap at least half the reference span on the same query, subject and strand. The test does not require matching scores, query endpoints or gap paths.
 - For each length with a provisional local CUDA decision, `bench` checks up to five more full batches. Each contains new origins and negative controls. The first failure of accuracy, completeness or memory limits cancels CUDA for the entire task and length. The median run time across all five must also beat BLAST+. Inspect `additional_checks` in the validation report for the seeds, outcomes and timings. Each pair of GPU and native searches adds two to `verification_trials`. These checks still sample a finite set of origins. Run BLAST+ directly if you need all of its local matches.
 - For mapping, word size 15 is a separate candidate between 11 and 28. It competes on both test panels and uses the same validation and memory checks. Older timing logs without any word 15 trials can still be scored. A partial set of such trials fails calibration.
-- When any preliminary 150-base mapping choice differs from blastn, `bench` adds one independent panel at that length. It uses the same number of positives and negative controls as the largest 150-base batch. Every positive has a 10% substitution probability per base and three short indel events. This challenges long exact seed words. The four external programs or presets and CUDA candidates that passed both timing panels run once each. The same placement and memory criteria apply. Only candidates that survive all applicable checks can be selected. The two original timing panels still determine speed and the choice at each count. Check `short_read_check` in `map-validation.json` for per-engine results, exclusions and timings. The extra runs contribute to `verification_trials`. Replaying old timing logs alone does not run this check.
-- An offline Lasso model of log latency is evaluated beside a table of measured medians. The CLI reads the small table. The validation panel screens decisions before use. It is part of calibration, not an independent estimate of future performance.
-- A single engine handles one FASTA file. For full and extended profiles, all lengths must be within 10% of one tested length. The router uses the closest measured count within the tested range. That choice is an estimate for intermediate counts. Quick profiles require the exact count and observed length range. For an unsupported batch the router uses blastn for mapping or the requested BLAST+ task for local search. If every decision uses that same fallback, it can skip reading the queries during classification. Errors and truncated GPUBLAST results do not publish a partial file.
+- On the legacy grids, when a preliminary 150-base mapping choice differs from blastn, `bench` adds one independent panel at that length. It uses the same number of positives and negative controls as the largest 150-base batch. Every positive has a 10% substitution probability per base and three short indel events. This challenges long exact seed words. The four external programs or presets and CUDA candidates that passed both timing panels run once each. The same placement and memory criteria apply. Only candidates that survive all applicable checks can be selected. The two original timing panels still determine speed and the choice at each count. Check `short_read_check` in `map-validation.json` for per-engine results, exclusions and timings. The extra runs contribute to `verification_trials`. Replaying old timing logs alone does not run this check.
+- On legacy grids an offline Lasso model of log latency is evaluated beside a table of measured medians. The CLI reads the small table. The validation panel screens decisions before use. It is part of calibration, not an independent estimate of future performance.
+- The first pass uses one engine for the whole file. For full and extended profiles, all lengths must be within 10% of one tested length. The router uses the closest measured count within the tested range. That choice is an estimate for intermediate counts. Quick profiles require the exact count and observed length range. For an unsupported batch the router uses blastn for mapping or the requested BLAST+ task for local search. If every decision uses that same fallback, it can skip reading the queries during classification. Errors and truncated GPUBLAST results do not publish a partial file.
 - A bundle built for one reference is local to its indexes. The runtime needs the relevant programs on PATH. Runtime failures are reported explicitly.
 
 ### Independent checks
 
-Keep the profile fixed and sample another panel with a different seed. The mapping audit compares against both BLAST+ tasks and both minimap2 presets. This writes one JSON record per length to `audit/audit.jsonl` and leaves the profile unchanged.
+Use a measured version 2 or 3 directory. Index-only setup has no timings
+to audit. The tools below check the selected engine directly, before any
+automatic recheck of unplaced queries. Keep the profile fixed and sample
+another panel with a different seed. The mapping audit compares against both BLAST+ tasks and both minimap2 presets. This writes one JSON record per length to `audit/audit.jsonl` and leaves the profile unchanged.
 
 ```sh
 python3 scripts/genome_eval/audit_route.py --binary /path/to/gpublast \

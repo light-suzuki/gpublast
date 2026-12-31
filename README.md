@@ -1,36 +1,41 @@
 # SeqRoute
 
-**0.10.0-alpha.2** · [Downloads](https://github.com/light-suzuki/seqroute/releases) · [日本語の使い方](docs/QUICKSTART.ja.md) · [CUDA-only project](https://github.com/light-suzuki/gpublast-cuda)
+**1.0.0** · [Downloads](https://github.com/light-suzuki/seqroute/releases) · [日本語の使い方](docs/QUICKSTART.ja.md) · [CUDA-only project](https://github.com/light-suzuki/gpublast-cuda)
 
-SeqRoute measures CUDA GPUBLAST, BLAST+ and minimap2 on your machine.
-Give it a reference directory and a query file. It chooses an engine for
-the whole file, runs the search and reports which engine ran.
+SeqRoute is a command-line program for Windows and Linux. Given a reference
+directory and a query file, it chooses CUDA GPUBLAST, BLAST+ or minimap2.
+The report names the engine and gives the reason for the choice.
 
 ## First search
 
 Use `.\seqroute.exe` in PowerShell or `./seqroute` in Linux and WSL2
-if the program is outside PATH. The downloadable builds include PTX.
-Genome setup needs a compatible NVIDIA driver, 64-bit Python 3.10+,
-`blastn`, `makeblastdb` and `minimap2` on PATH. Start with an uncompressed
-genome FASTA containing a contig longer than 100 kb. Use a fresh output
-directory on the drive where you plan to search.
+if the program is outside PATH. For DNA setup, install 64-bit Python 3.10+
+and put `blastn`, `makeblastdb` and `minimap2` on PATH. Use an uncompressed
+reference FASTA and a new output directory. CUDA needs a compatible NVIDIA
+driver. The downloads include PTX. Index-only and adaptive DNA setup
+can still choose external engines if no CUDA device is available.
 
 ```sh
-seqroute bench --once -r genome.fa -o ref
-seqroute -d ref -q ref/test-150-64.fa --explain
-seqroute -d ref -q ref/test-150-64.fa -o positions.tsv
+seqroute index -r genome.fa -o ref
+seqroute -d ref -q reads.fa --explain
+seqroute -d ref -q reads.fa -o positions.tsv
 ```
 
-The first command prepares indexes and measures each candidate once per
-batch. Omit `--once` for three timings per batch and a check for repeatable
-results. Both modes keep separate training and validation panels. Large
-genomes can still take time to index and search. Supply `-t 8` to use eight
-threads and skip the thread comparison.
+`index` builds all the indexes and estimates placement routes from the input
+and hardware. It runs no trial searches. Use `bench` in place of `index`
+to compare speed and placement accuracy on the target machine. It needs a
+contig longer than 100 kb with enough unambiguous bases to sample.
 
-The example uses a 64-query file generated during quick setup. Replace it
-with your FASTA or FASTQ for real searches. Quick setup measures only the
-64-query and 16-query batches [described below](#what-the-benchmark-covers).
-Other counts use BLAST+ by default. For a large file of short reads,
+```sh
+seqroute bench --once -r genome.fa -o measured
+seqroute -d measured -q measured/test-150-64.fa --explain
+seqroute -d measured -q reads.fq.gz -o measured-positions.tsv
+```
+
+Both commands start from the reference FASTA. Pick one when setting up
+a new directory. `--once` times each comparison once. Omit it for three
+timings and repeatability checks. Supply `-t 8` during setup to select
+eight threads and skip thread comparisons. For large short-read files,
 `seqroute map -d ref -q reads.fq.gz -x sr -o reads.tsv` selects minimap2 directly.
 
 Omit `-o` to see the plan without searching. With `-o`, the report shows
@@ -50,12 +55,15 @@ affect the result file. Files are never overwritten. Use `seqroute search --help
 | Keep minimap2 PAF for independent reads | `seqroute map -d ref -q reads.fq.gz -x sr --raw -o reads.paf` |
 | Use a prebuilt BLAST+ database without calibration | `seqroute blastp --blast-db proteins -q peptides.fa -o ncbi-aa.tsv` |
 | Check the GPU, free VRAM and transfer speed | `seqroute doctor -d ref --bench` |
+| Limit the estimated GPU buffer budget to 8 GiB | `seqroute -d ref -q reads.fa --vram-mib 8192 --explain` |
 
 `doctor` works without `-d` for a quick device check. Give it the same
 directory as a search to estimate reference transfer time. It reports the
 fixed buffer budget for DNA or the largest VRAM requirement among selected
 CUDA batches for a protein search. These figures exclude CUDA context
-overhead. The transfer estimate excludes disk I/O.
+overhead. The transfer estimate excludes disk I/O. Use `seqroute doctor
+-d ref --vram-mib 8192` to estimate capacity with a smaller VRAM budget.
+[Device diagnostics](docs/DEVICE_CHECKS.md) explain the limits.
 
 The default DNA TSV has a header and ten columns. Query and subject spans
 are one-based, inclusive and ascending. The strand column gives their
@@ -68,7 +76,7 @@ placement and local search have different quality criteria.
 
 ### Primer pairs
 
-`seqroute primers` uses the CUDA scan directly. It reads a measured genome
+`seqroute primers` uses the CUDA scan directly. It reads an indexed genome
 directory or a GPUBLAST nucleotide database. Supply a table with one pair
 per line, with the name, forward sequence and reverse sequence separated
 by tabs. The plan distinguishes input pairs from the reactions tested
@@ -88,8 +96,9 @@ other settings see [primer options](docs/PRIMER_ORIENTATION.md).
 
 Use a separate directory for each of `blastp`, `blastx`, `tblastn` or
 `tblastx`. Supply at least 16 distinct representative queries for calibration.
-SeqRoute reads the task from the directory. Ordinary searches report
-one best subject per matched query. Use `--native` for all BLAST+ rows.
+The default protein setup checks a second, smaller panel when possible.
+SeqRoute reads the task from the directory and reports one best subject
+per matched query. Use `--native` for all BLAST+ rows.
 
 ```sh
 seqroute bench --task blastp -r proteins.fa -q representative.fa -o aa
@@ -103,11 +112,26 @@ the recheck includes ties for the leading subject that disagree on strand.
 
 ## What the benchmark covers
 
-The quick genome setup tests 64 queries of about 150 bases and 16 of
-about 1,000 bases. It uses BLAST+ outside those measured sizes. Use
-`--full` or `--extended` to cover a wider range. Keep `BLAST_USAGE_REPORT`
-consistent between calibration and search. Calibration files include
-sequence data. Keep them as private as the inputs.
+The default DNA benchmark checks placements at 90, 150, 250, 500, 1,000,
+2,000, 3,000, 5,000 and 10,000 bases. For batches of up to 4,096 queries
+of 75–12,000 bases, it estimates search time from the actual lengths and
+counts. A mixed batch can only use candidates that passed the placement
+checks in every represented range. It may fall back to BLAST+ if there is
+no common candidate. Estimated times exclude optional rechecks.
+
+In the default ten-column placement output from `index` or the adaptive
+benchmark, SeqRoute sends unplaced queries to BLAST+ blastn together.
+The last column identifies the source of each row. This step cannot
+repair a wrong placement that already had a hit. `--raw` and explicit
+minimap2 presets preserve the selected engine's output without rechecks.
+
+Local DNA searches have separate, stricter checks. They start with
+150 and 1,000 bases. Additional lengths are tested when the corresponding
+CUDA method qualifies and beats its BLAST+ counterpart on both placement
+panels. Index-only local searches use BLAST+. The original grids are still
+available with `--quick`, `--full` and `--extended`. Keep
+`BLAST_USAGE_REPORT` consistent between calibration and search.
+Calibration directories contain sequences. Keep them as private as the inputs.
 
 The benchmark times fresh processes, including index loading, GPU transfer
 and output. The OS may cache files. A candidate must pass the relevant

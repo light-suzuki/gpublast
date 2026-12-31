@@ -575,6 +575,10 @@ pub(super) fn run(a: &Args, root: &Path, start: Instant) -> Result<()> {
         mut use_gpu,
         records,
     } = p.select(&a.query, task, &mut plan)?;
+    if use_gpu && super::over_budget(&mut plan, a.vram_mib) {
+        plan["reason"] = "vram_budget".into();
+        use_gpu = false;
+    }
     if use_gpu {
         if let Some(reason) = p.transfer_fallback(root, &mut plan)? {
             plan["reason"] = reason.into();
@@ -809,6 +813,18 @@ mod tests {
         let selected = p.select(&q, task, &mut plan).unwrap();
         assert_eq!(selected.use_gpu, cfg!(feature = "cuda"));
         assert_eq!(plan["total_length"], 10);
+        // When only the combined batch was fast, matching lengths alone
+        // must not admit the smaller count.
+        p.decisions[0].min_count = 3;
+        p.check(dir.path(), task, None).unwrap();
+        assert!(!p.select(&q, task, &mut plan).unwrap().use_gpu);
+        assert_eq!(plan["reason"], "outside_calibration");
+        fs::write(&q, b">a\nFFFF\n>b\nFFYYYY\n>c\nYYYYY\n").unwrap();
+        assert_eq!(
+            p.select(&q, task, &mut plan).unwrap().use_gpu,
+            cfg!(feature = "cuda")
+        );
+        p.decisions[0].min_count = 2;
         let dest = dir.path().join("native.fa");
         fs::write(&q, b">a\nAAAA\n>a\nGGGG\n").unwrap();
         native_query(&q, task, selected.records.as_deref(), &dest).unwrap();
